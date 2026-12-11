@@ -81,8 +81,34 @@ def tags_for_services(services):
     return sorted(tags)
 
 
+# tags that address a web application (scanned as URLs); the rest are network services
+_WEB_TAGS = {"apache", "nginx", "tomcat", "iis", "jetty", "php", "wordpress", "drupal",
+             "joomla", "weblogic", "jenkins", "gitlab", "jira"}
+
+
+def eligibility_rows():
+    """Reference table: which detected services are eligible for Nuclei and how they are tested.
+
+    Returns rows [{tag, matches, target}] grouped by nuclei tag, plus the generic fallback.
+    """
+    by_tag = {}
+    for kw, tag in TAG_KEYWORDS:
+        by_tag.setdefault(tag, []).append(kw)
+    rows = []
+    for tag in sorted(by_tag):
+        target = "URL (http/https)" if tag in _WEB_TAGS else "host:port"
+        rows.append({"tag": tag, "matches": ", ".join(dict.fromkeys(by_tag[tag])), "target": target})
+    # Everything else still gets tested generically as host:port with broad templates.
+    rows.append({"tag": "— (any other service)", "matches": "anything with a host and open port",
+                 "target": "host:port"})
+    return rows
+
+
 def build_nuclei_cmd(bin_, targets_file, out_file, severity=None, rate=None, tags=None, cve_ids=None):
-    cmd = [bin_, "-l", str(targets_file), "-jsonl", "-silent", "-nc", "-o", str(out_file)]
+    # -stats/-stats-interval emit periodic progress lines so the web UI can stream a live
+    # terminal; -nc keeps them colour-free for the browser. Results still go to -o as JSONL.
+    cmd = [bin_, "-l", str(targets_file), "-jsonl", "-nc", "-stats", "-stats-interval", "5",
+           "-o", str(out_file)]
     if severity:
         cmd += ["-severity", ",".join(severity)]
     if rate:

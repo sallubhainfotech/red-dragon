@@ -19,9 +19,9 @@ Python 3.8+ required. Works on Kali/Linux, macOS and Windows.
 git clone https://github.com/sallubhainfotech/red-dragon.git
 cd red-dragon
 
-# 2. install Python dependencies
-python3 -m pip install --break-system-packages -r requirements.txt
-#    (on Kali you can instead run: bash setup.sh  — it also installs nmap, metasploit & exploitdb)
+# 2. install everything Red Dragon needs (nmap, metasploit, exploitdb, Go, libpcap, naabu, nuclei)
+bash install.sh                   # checks what you already have and installs ONLY what's missing (safe to re-run)
+#    (just the Python deps instead? python3 -m pip install -r requirements.txt)
 
 # 3. (recommended) add a free NVD API key — speeds up lookups ~10x
 python3 run.py key --set YOUR-NVD-API-KEY      # get one at https://nvd.nist.gov/developers/request-an-api-key
@@ -93,7 +93,8 @@ Fuzzy Nmap guesses like `Samba 3.X - 4.X`, and services with no version, are **s
 
 ```bash
 git clone https://github.com/sallubhainfotech/red-dragon.git && cd red-dragon
-bash setup.sh                     # apt installs python3-requests, python3-flask, exploitdb, metasploit-framework
+bash install.sh                   # installs only what's missing: nmap, metasploit, exploitdb, Go, libpcap, naabu, nuclei
+                                  # (setup.sh also works — it just calls install.sh)
 python3 run.py key --set YOUR-KEY # free key: https://nvd.nist.gov/developers/request-an-api-key
                                   # (or save it in the web UI: Settings)
 python3 run.py check              # shows API key, NVD reachability, MSF + Exploit-DB paths
@@ -241,6 +242,11 @@ Options: severity filter, rate limit, and "only templates for CVEs we matched". 
 CSRF-protected, requires the *I am authorised* checkbox, and streams progress like the Scan page. Results table: template
 ID, name, severity, host:port, matched-at, CVE, Confirmed.
 
+A **live terminal** on the page streams Nuclei's progress (`-stats` output) in real time while the scan runs, so you can
+watch what it's doing. The page also shows a **"What's eligible for Nuclei"** table — every parsed service with a host and
+open port is tested (web services as URLs, everything else as `host:port`), and detected products (apache, nginx, ssh,
+mysql, ftp, smb, rdp, wordpress…) additionally trigger that service's focused template tag.
+
 **Install Nuclei:**
 ```bash
 sudo apt install nuclei
@@ -324,8 +330,8 @@ cloud and AI/LLM security. Red Dragon started as a personal upskilling project t
 during engagements: turn a raw scan into a prioritised, plain-English, client-ready picture in minutes.
 
 - **GitHub:** [@sallubhainfotech](https://github.com/sallubhainfotech)
-- **Blog:** https://medium.com/@sulmanfarooq531
-- **Website:** https://cyberdexter.io
+- **Blog:** _add your Medium link_
+- **Website:** _add your site_
 
 Feedback, issues and pull requests are welcome. If Red Dragon is useful to you, a ⭐ on the repo is appreciated.
 

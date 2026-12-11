@@ -1001,6 +1001,25 @@ class NucleiModule(unittest.TestCase):
         self.assertIn("-id", c2)
         self.assertNotIn("-tags", c2)
 
+    def test_build_cmd_streams_stats(self):
+        from cvecorr import nuclei as N
+        cmd = N.build_nuclei_cmd("nuclei", "t.txt", "o.jsonl")
+        self.assertIn("-stats", cmd)                       # live progress for the web terminal
+        self.assertEqual(cmd[cmd.index("-stats-interval") + 1], "5")
+        self.assertNotIn("-silent", cmd)                   # silent would suppress the live output
+
+    def test_eligibility_rows(self):
+        from cvecorr import nuclei as N
+        rows = N.eligibility_rows()
+        tags = {r["tag"] for r in rows}
+        self.assertIn("apache", tags)
+        self.assertIn("ssh", tags)
+        apache = next(r for r in rows if r["tag"] == "apache")
+        self.assertEqual(apache["target"], "URL (http/https)")
+        ssh = next(r for r in rows if r["tag"] == "ssh")
+        self.assertEqual(ssh["target"], "host:port")
+        self.assertTrue(any("any other service" in r["tag"] for r in rows))  # generic fallback row
+
     def test_parse_jsonl(self):
         from cvecorr import nuclei as N
         f = N.parse_nuclei_jsonl(self.NDATA)

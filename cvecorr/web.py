@@ -25,8 +25,16 @@ EXTRA_CSS = """<style>
 .prog{height:10px;border-radius:99px;background:var(--surface2);overflow:hidden;margin-top:14px;display:none}
 .prog div{height:100%;width:0;background:linear-gradient(90deg,var(--brand1),var(--brand3));transition:width .4s}
 .msg{margin-top:10px;font-size:14px;color:var(--ink2);white-space:pre-wrap}
-.term{margin-top:10px;font:12.5px/1.5 ui-monospace,Menlo,Consolas,monospace;background:#0b1020;color:#c9d4ff;
- border-radius:10px;padding:10px 12px;max-height:150px;overflow:auto;display:none;white-space:pre-wrap}
+.term{margin:0;font:12.5px/1.5 ui-monospace,Menlo,Consolas,monospace;background:#0b1020;color:#c9d4ff;
+ border-radius:0 0 10px 10px;padding:10px 12px;height:240px;overflow:auto;white-space:pre-wrap}
+.termwrap{margin-top:12px;display:none;border-radius:10px;box-shadow:0 1px 4px rgba(0,0,0,.25)}
+.termbar{display:flex;align-items:center;gap:7px;background:#161c33;padding:7px 12px;border-radius:10px 10px 0 0}
+.termbar .dot{width:11px;height:11px;border-radius:99px;background:#ec6a5e;display:inline-block}
+.termttl{margin-left:8px;color:#8fa0d6;font:11.5px/1 ui-monospace,monospace;text-transform:uppercase;letter-spacing:.06em}
+.etable{width:100%;border-collapse:collapse;font-size:13.5px}
+.etable th,.etable td{padding:8px 12px;text-align:left;border-bottom:1px solid var(--line)}
+.etable th{font-size:11px;text-transform:uppercase;color:var(--muted);letter-spacing:.04em}
+.etable tr:hover{background:var(--surface2)} .nwrap{overflow:auto;max-height:46vh}
 .cols{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:12px}
 @media (max-width:860px){.cols{grid-template-columns:1fr}}
 .steps{margin:0;padding-left:20px;color:var(--ink2);font-size:14px}.steps li{margin:6px 0}
@@ -155,7 +163,7 @@ function poll(id){fetch('/job/'+id).then(r=>r.json()).then(j=>{
   go=document.getElementById('go');
  if(bar)bar.style.width=Math.max(4,j.total?100*j.done/j.total:(j.state==='scanning'?60:30))+'%';
  if(msg)msg.textContent=j.message;
- if(term&&j.tail){term.style.display='block';term.textContent=j.tail;term.scrollTop=term.scrollHeight}
+ if(term&&j.tail){const tw=document.getElementById('termwrap');if(tw)tw.style.display='block';else term.style.display='block';term.textContent=j.tail;term.scrollTop=term.scrollHeight}
  if(j.state==='done'){if(bar)bar.style.width='100%';location.href='/report/'+id}
  else if(j.state==='error'){if(msg)msg.textContent='Error: '+j.message;if(go)go.disabled=false}
  else setTimeout(()=>poll(id),1200)})}
@@ -435,6 +443,9 @@ findbtn.onclick=async()=>{if(!xf.files.length){xmsg.textContent='Choose a scan f
                 "<div class='alert err'>Nuclei is not installed. Install it with <code>apt install nuclei</code> or "
                 "<code>go install github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest</code>, "
                 "then <code>nuclei -update-templates</code>.</div>")
+        elig_rows = "".join(
+            f"<tr><td>{esc(r['matches'])}</td><td><code>{esc(r['tag'])}</code></td>"
+            f"<td>{esc(r['target'])}</td></tr>" for r in nuclei.eligibility_rows())
         body = f"""{EXTRA_CSS}
 <div class=cols>
 <section class="card pad">
@@ -461,7 +472,12 @@ findbtn.onclick=async()=>{if(!xf.files.length){xmsg.textContent='Choose a scan f
   <div class=row style="margin-top:16px"><button class=btn id=go type=submit {'disabled' if not installed else ''}>Run Nuclei</button>
    <button class="btn ghost" id=stop type=button style="display:none">Stop</button></div>
  </form>
- <div class=prog id=prog><div id=bar></div></div><div class=msg id=msg></div><pre class=term id=term></pre>
+ <div class=prog id=prog><div id=bar></div></div><div class=msg id=msg></div>
+ <div class=termwrap id=termwrap>
+   <div class=termbar><span class=dot></span><span class=dot style="background:#f5bf4f"></span>
+    <span class=dot style="background:#5ad17a"></span><span class=termttl>live nuclei output</span></div>
+   <pre class=term id=term></pre>
+ </div>
 </section>
 <aside class="card pad">
  <h3 class=t>How it works</h3>
@@ -471,7 +487,16 @@ findbtn.onclick=async()=>{if(!xf.files.length){xmsg.textContent='Choose a scan f
  <b>matched CVE IDs</b> if you tick the box.</li>
  <li>CVEs Nuclei validates are marked <b>Confirmed</b> and link back to the correlation.</li></ol>
  <h3 class=t style="margin-top:18px">Recent</h3><ul class=jobs>{recent_jobs_html()}</ul>
-</aside></div>"""
+</aside></div>
+<section class="card pad" style="margin-top:12px">
+ <h3 class=t>What's eligible for Nuclei</h3>
+ <p class=muted style="margin:4px 0 10px;color:var(--muted);font-size:13.5px">Every parsed service with a host and an
+ open port is tested. Web services (HTTP/HTTPS) are probed as URLs; everything else as <code>host:port</code>. When a
+ product below is detected, Red Dragon also runs that service's focused Nuclei template tag.</p>
+ <div class=nwrap><table class=etable>
+  <thead><tr><th>Service / product detected</th><th>Nuclei template tag</th><th>Tested as</th></tr></thead>
+  <tbody>{elig_rows}</tbody></table></div>
+</section>"""
         script = POLL_JS + """
 const f=document.getElementById('f'),file=document.getElementById('file'),drop=document.getElementById('drop'),
  fname=document.getElementById('fname'),msg=document.getElementById('msg'),prog=document.getElementById('prog'),
@@ -484,7 +509,8 @@ drop.addEventListener('drop',ev=>{if(ev.dataTransfer.files.length){file.files=ev
 f.onsubmit=async e=>{e.preventDefault();
  if(!file.files.length){msg.textContent='Choose a scan file first.';return}
  if(!document.getElementById('auth').checked){msg.textContent='Please confirm you are authorised to test these targets.';return}
- go.disabled=true;prog.style.display='block';document.getElementById('bar').style.width='4%';msg.textContent='Uploading…';term.textContent='';
+ go.disabled=true;prog.style.display='block';document.getElementById('bar').style.width='4%';msg.textContent='Uploading…';
+ document.getElementById('termwrap').style.display='block';term.textContent='$ uploading '+file.files[0].name+' …\\n';
  const r=await fetch('/nuclei/run',{method:'POST',body:new FormData(f),headers:{'X-CSRF-Token':CSRF}});
  let j={};try{j=await r.json()}catch(_){}
  if(!r.ok){msg.textContent=j.error||('Could not start (HTTP '+r.status+')');go.disabled=false;return}
@@ -529,6 +555,7 @@ resume('nuclei',(id)=>{cur=id;stop.style.display=''});
                 job["state"] = "running"
                 # Correlate first so we know which CVEs to confirm / optionally target.
                 job["message"] = "Correlating versions to CVEs…"
+                job["tail"] = f"[*] {len(targets)} target(s) built from scan\n[*] Correlating versions to CVEs…"
                 with lock:
                     findings, summary = Correlator(nvd, exploits).correlate(services)
                 matched_cves = {f.cve_id for f in findings}
@@ -541,9 +568,10 @@ resume('nuclei',(id)=>{cur=id;stop.style.display=''});
                 def on_phase(t):
                     job["state"] = "scanning"
                     job["message"] = t
+                    job["tail"] = (job["tail"] + "\n[*] " + t).strip()[-4000:]
 
                 def on_line(ln):
-                    job["tail"] = (job["tail"] + "\n" + ln).strip()[-1500:]
+                    job["tail"] = (job["tail"] + "\n" + ln).strip()[-4000:]
 
                 tags = nuclei.tags_for_services(services) if not only_matched else None
                 nfindings = nuclei.run_nuclei([t[0] for t in targets], bin_=nuclei_bin, severity=severity or None,
