@@ -473,7 +473,7 @@ class WebScanRoutes(ConfigAndWeb):
         return c.get(path).get_data(as_text=True).split("const CSRF='")[1].split("'")[0]
 
     def test_pages_and_nav(self):
-        c = self.app({"nmap": "/usr/bin/nmap", "rustscan": None, "masscan": None, "amass": None}).test_client()
+        c = self.app({"nmap": "/usr/bin/nmap", "rustscan": None, "masscan": None, "naabu": None}).test_client()
         self.assertEqual(c.get("/").status_code, 302)              # / redirects to /scan
         for path in ("/scan", "/upload", "/settings"):
             self.assertEqual(c.get(path).status_code, 200, path)
@@ -523,7 +523,7 @@ class WebScanRoutes(ConfigAndWeb):
         fake.write_text("#!/usr/bin/env python3\nimport sys\no=sys.argv[sys.argv.index('-oX')+1]\n"
                         f"open(o,'w').write({sample!r})\n")
         fake.chmod(0o755)
-        app = self.app({"nmap": str(fake), "rustscan": None, "masscan": None, "amass": None})
+        app = self.app({"nmap": str(fake), "rustscan": None, "masscan": None, "naabu": None})
         c = app.test_client()
         tok = self.token(c)
         r = c.post("/scan/run", data={"engine": "nmap", "targets": "192.168.56.101", "authorized": "on"},
@@ -859,6 +859,227 @@ class TlsEndpointExtraction(unittest.TestCase):
         # CSRF enforced
         self.assertEqual(c.post("/tls/extract", data={"file": (io.BytesIO(xml), "s.xml")},
                                 content_type="multipart/form-data").status_code, 403)
+
+
+class WebAuth(unittest.TestCase):
+    def setUp(self):
+        import tempfile, os
+        os.environ["CVECORR_CONFIG"] = str(Path(tempfile.mkdtemp()) / "c.json")
+        os.environ.pop("NVD_API_KEY", None)
+        self.tmp = Path(tempfile.mkdtemp())
+
+    def _app(self):
+        from cvecorr.nvd import NVDClient
+        from cvecorr.web import create_app
+        nvd = NVDClient(cache_dir=self.tmp, offline=True, log=lambda m: None)
+        ex = ExploitIndex(msf_path="/x", edb_path="/x", cache_dir=self.tmp, log=lambda m: None)
+        return create_app(nvd, ex)
+
+    def test_open_when_no_user(self):
+        from cvecorr import config
+        self.assertFalse(config.auth_enabled())
+        self.assertEqual(self._app().test_client().get("/scan").status_code, 200)
+
+    def test_login_required_and_flow(self):
+        from cvecorr import config
+        config.set_auth("dexter", "hunter2")
+        self.assertTrue(config.verify_auth("dexter", "hunter2"))
+        self.assertFalse(config.verify_auth("dexter", "nope"))
+        self.assertFalse(config.verify_auth("eve", "hunter2"))
+        c = self._app().test_client()
+        self.assertEqual(c.get("/scan").status_code, 302)                      # redirect to login
+        self.assertEqual(c.post("/scan/run", data={}).status_code, 401)        # API blocked
+        self.assertIsNone(c.get("/whoami").get_json()["user"])
+        tok = c.get("/login").get_data(as_text=True).split('name=csrf value="')[1].split('"')[0]
+        self.assertEqual(c.post("/login", data={"csrf": tok, "username": "dexter",
+                                "password": "bad", "next": "/scan"}).status_code, 401)
+        r = c.post("/login", data={"csrf": tok, "username": "dexter", "password": "hunter2", "next": "/scan"})
+        self.assertEqual(r.status_code, 302)
+        self.assertEqual(c.get("/scan").status_code, 200)                      # now allowed
+        self.assertEqual(c.get("/whoami").get_json()["user"], "dexter")
+        c.get("/logout")
+        self.assertEqual(c.get("/scan").status_code, 302)                      # logged out
+
+    def test_login_next_is_sanitized(self):
+        from cvecorr import config
+        config.set_auth("d", "secret1")
+        c = self._app().test_client()
+        tok = c.get("/login").get_data(as_text=True).split('name=csrf value="')[1].split('"')[0]
+        r = c.post("/login", data={"csrf": tok, "username": "d", "password": "secret1",
+                                   "next": "//evil.com/x"})
+        self.assertEqual(r.headers.get("Location"), "/scan")                   # open-redirect blocked
+
+
+class NaabuEngine(unittest.TestCase):
+    def test_build_cmd(self):
+        from cvecorr import scanner as S
+        cmd = S.build_naabu_cmd("naabu", ["10.0.0.5", "10.0.0.6"], "")
+        self.assertEqual(cmd[0], "naabu")
+        self.assertIn("10.0.0.5,10.0.0.6", cmd)
+        self.assertIn("-json", cmd)
+        self.assertIn("-silent", cmd)
+        self.assertIn("-top-ports", cmd)
+        cmd2 = S.build_naabu_cmd("naabu", ["10.0.0.5"], "22,80")
+        self.assertEqual(cmd2[cmd2.index("-p") + 1], "22,80")
+        self.assertNotIn("-top-ports", cmd2)
+        with self.assertRaises(S.ScanError):
+            S.build_naabu_cmd("naabu", ["x"], "99,bad")
+
+    def test_ports_from_naabu(self):
+        import tempfile
+        from cvecorr import scanner as S
+        f = Path(tempfile.mkdtemp()) / "n.json"
+        f.write_text('{"host":"10.0.0.5","ip":"10.0.0.5","port":22}\n'
+                     '{"host":"10.0.0.5","port":80}\n{"ip":"10.0.0.6","port":443}\n\nbad line\n')
+        got = S._ports_from_naabu(f)
+        self.assertEqual(got["10.0.0.5"], "22,80")
+        self.assertEqual(got["10.0.0.6"], "443")
+
+    def test_run_scan_naabu_pipeline(self):
+        import stat, tempfile
+        from cvecorr import scanner as S
+        from cvecorr.parsers import parse_file
+        d = Path(tempfile.mkdtemp())
+        naabu = d / "naabu"
+        naabu.write_text("#!/usr/bin/env python3\nimport sys\n"
+                         "o=sys.argv[sys.argv.index('-o')+1]\n"
+                         "open(o,'w').write('{\"host\":\"192.168.56.101\",\"port\":21}\\n"
+                         "{\"host\":\"192.168.56.101\",\"port\":80}\\n')\n")
+        nmap = d / "nmap"
+        sample = (ROOT / "samples" / "sample_nmap.xml").read_text()
+        nmap.write_text("#!/usr/bin/env python3\nimport sys\no=sys.argv[sys.argv.index('-oX')+1]\n"
+                        f"open(o,'w').write({sample!r})\n")
+        for fx in (naabu, nmap):
+            fx.chmod(fx.stat().st_mode | stat.S_IEXEC | stat.S_IRWXU)
+        fmt, xml = S.run_scan("naabu", ["192.168.56.101"], tools={"naabu": str(naabu), "nmap": str(nmap)})
+        self.assertEqual(fmt, "nmap")
+        self.assertTrue(parse_file(xml)[1])
+
+    def test_naabu_needs_nmap(self):
+        import stat, tempfile
+        from cvecorr import scanner as S
+        d = Path(tempfile.mkdtemp())
+        naabu = d / "naabu"
+        naabu.write_text("#!/usr/bin/env python3\nimport sys\no=sys.argv[sys.argv.index('-o')+1]\n"
+                         "open(o,'w').write('{\"host\":\"10.0.0.5\",\"port\":22}\\n')\n")
+        naabu.chmod(naabu.stat().st_mode | stat.S_IEXEC | stat.S_IRWXU)
+        with self.assertRaises(S.ScanError):
+            S.run_scan("naabu", ["10.0.0.5"], tools={"naabu": str(naabu), "nmap": None})
+
+
+class NucleiModule(unittest.TestCase):
+    NDATA = ('{"template-id":"CVE-2021-41773","info":{"name":"Apache 2.4.49 Path Traversal",'
+             '"severity":"high","classification":{"cve-id":["CVE-2021-41773"]}},'
+             '"host":"10.0.0.5","matched-at":"http://10.0.0.5/","type":"http"}\n'
+             '{"template-id":"tech-detect:nginx","info":{"name":"Nginx","severity":"info"},'
+             '"host":"10.0.0.6","matched-at":"http://10.0.0.6"}\n')
+
+    def test_target_for_service(self):
+        from cvecorr import nuclei as N
+        self.assertEqual(N.target_for_service("h", "443", "https"), "https://h:443")
+        self.assertEqual(N.target_for_service("h", "80", "http"), "http://h:80")
+        self.assertEqual(N.target_for_service("h", "22", "ssh"), "h:22")
+        self.assertTrue(N.target_for_service("h", "8443", "").startswith("https://"))
+        self.assertTrue(N.target_for_service("h", "9999", "", "Apache httpd").startswith("http://"))
+
+    def test_tags(self):
+        from cvecorr import nuclei as N
+        self.assertIn("apache", N.tags_for_service("http", "Apache httpd"))
+        self.assertIn("ssh", N.tags_for_service("ssh", "OpenSSH"))
+        self.assertIn("mysql", N.tags_for_service("mysql", "MySQL"))
+
+    def test_build_cmd(self):
+        from cvecorr import nuclei as N
+        cmd = N.build_nuclei_cmd("nuclei", "t.txt", "o.jsonl", severity=["high", "critical"], rate=200, tags=["apache"])
+        self.assertEqual(cmd[0], "nuclei")
+        self.assertIn("-jsonl", cmd)
+        self.assertEqual(cmd[cmd.index("-severity") + 1], "high,critical")
+        self.assertEqual(cmd[cmd.index("-rate-limit") + 1], "200")
+        self.assertIn("-tags", cmd)
+        # cve_ids take precedence over tags
+        c2 = N.build_nuclei_cmd("nuclei", "t", "o", cve_ids={"CVE-2021-41773"}, tags=["apache"])
+        self.assertIn("-id", c2)
+        self.assertNotIn("-tags", c2)
+
+    def test_parse_jsonl(self):
+        from cvecorr import nuclei as N
+        f = N.parse_nuclei_jsonl(self.NDATA)
+        self.assertEqual(f[0]["template_id"], "CVE-2021-41773")
+        self.assertIn("CVE-2021-41773", f[0]["cve"])
+        self.assertEqual(f[0]["severity"], "high")
+        self.assertEqual(f[1]["cve"], [])
+
+    def test_annotate_confirmed(self):
+        from cvecorr import nuclei as N
+        f = N.parse_nuclei_jsonl(self.NDATA)
+        N.annotate_confirmed(f, {"CVE-2021-41773"})
+        self.assertTrue(f[0]["confirmed"])
+        self.assertFalse(f[1]["confirmed"])
+
+    def test_build_targets(self):
+        from cvecorr import nuclei as N
+        from cvecorr.models import Service
+        t = [x[0] for x in N.build_targets([Service(host="h", port="443", service="https"),
+                                            Service(host="h", port="22", service="ssh")])]
+        self.assertIn("https://h:443", t)
+        self.assertIn("h:22", t)
+
+    def test_report_html_and_json(self):
+        from cvecorr import nuclei as N
+        from cvecorr.models import Service
+        f = N.annotate_confirmed(N.parse_nuclei_jsonl(self.NDATA), {"CVE-2021-41773"})
+        svcs = [Service(host="10.0.0.5", port="80", service="http", product="Apache httpd", version="2.4.49")]
+        html = N.to_html(f, svcs, N.meta_for(2))
+        self.assertIn("Nuclei report", html)
+        self.assertIn("Confirmed", html)
+        self.assertIn("CVE-2021-41773", html)
+        import json as _j
+        self.assertEqual(len(_j.loads(N.to_json(f, svcs, N.meta_for(2)))["findings"]), 2)
+        self.assertIn("CVE-2021-41773", N.to_csv(f))
+
+
+class NucleiWebRoute(unittest.TestCase):
+    def setUp(self):
+        import os, tempfile
+        os.environ["CVECORR_CONFIG"] = str(Path(tempfile.mkdtemp()) / "c.json")
+        os.environ.pop("NVD_API_KEY", None)
+        self.tmp = Path(tempfile.mkdtemp())
+
+    def test_run_pipeline(self):
+        import io, stat, time
+        import cvecorr.nuclei as N
+        from cvecorr.nvd import NVDClient
+        from cvecorr.web import create_app
+        fake = self.tmp / "nuclei"
+        fake.write_text("#!/usr/bin/env python3\nimport sys\no=sys.argv[sys.argv.index('-o')+1]\n"
+                        "open(o,'w').write('{\"template-id\":\"tech-detect\",\"info\":{\"name\":\"Apache\",\"severity\":\"info\"},"
+                        "\"host\":\"192.168.56.101\",\"matched-at\":\"http://192.168.56.101/\"}\\n')\n")
+        fake.chmod(fake.stat().st_mode | stat.S_IEXEC | stat.S_IRWXU)
+        orig = N.available_nuclei
+        N.available_nuclei = lambda: str(fake)
+        try:
+            nvd = NVDClient(cache_dir=self.tmp, offline=True, log=lambda m: None)
+            ex = ExploitIndex(msf_path="/x", edb_path="/x", cache_dir=self.tmp, log=lambda m: None)
+            c = create_app(nvd, ex).test_client()
+            tok = c.get("/nuclei").get_data(as_text=True).split("const CSRF='")[1].split("'")[0]
+            sample = (ROOT / "samples" / "sample_nmap.xml").read_bytes()
+            # auth + csrf enforced
+            self.assertEqual(c.post("/nuclei/run", data={"file": (io.BytesIO(sample), "s.xml")},
+                             content_type="multipart/form-data").status_code, 403)
+            r = c.post("/nuclei/run", data={"file": (io.BytesIO(sample), "s.xml"), "authorized": "on"},
+                       headers={"X-CSRF-Token": tok}, content_type="multipart/form-data")
+            self.assertEqual(r.status_code, 200)
+            jid = r.get_json()["job"]
+            for _ in range(60):
+                st = c.get("/job/" + jid).get_json()
+                if st["state"] in ("done", "error"):
+                    break
+                time.sleep(0.1)
+            self.assertEqual(st["state"], "done", st["message"])
+            self.assertIn("Nuclei report", c.get("/report/" + jid).get_data(as_text=True))
+            self.assertEqual(c.get("/report/" + jid + ".csv").status_code, 200)
+        finally:
+            N.available_nuclei = orig
 
 
 class OtherParsers(unittest.TestCase):

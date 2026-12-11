@@ -13,9 +13,10 @@ Engines:
   nmap     -sV service/version scan -> Nmap XML directly.
   rustscan fast port sweep, hands the open ports to nmap -sV (needs nmap installed).
   masscan  very fast port discovery, then nmap -sV on just the ports found.
-  amass    passive subdomain enumeration of a domain, then nmap -sV on the hosts.
+  naabu    fast port discovery (ProjectDiscovery), then nmap -sV on just the ports found.
 """
 import ipaddress
+import json
 import re
 import shutil
 import subprocess
@@ -24,7 +25,7 @@ import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-ENGINES = ("nmap", "rustscan", "masscan", "amass")
+ENGINES = ("nmap", "rustscan", "masscan", "naabu")
 
 PROFILES = {
     "quick": {"label": "Quick (top 100 ports)", "nmap": ["-F", "-T4"]},
@@ -38,7 +39,6 @@ _HOSTNAME = re.compile(
     r"^(?=.{1,253}$)([A-Za-z0-9_](?:[A-Za-z0-9_-]{0,62}[A-Za-z0-9_])?\.)*"
     r"[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,62}[A-Za-z0-9_])?$")
 _PORTS = re.compile(r"^(\d{1,5}(-\d{1,5})?)(,\d{1,5}(-\d{1,5})?)*$")
-_DOMAIN = re.compile(r"^(?=.{1,253}$)([A-Za-z0-9](?:[A-Za-z0-9-]{0,62}[A-Za-z0-9])?\.)+[A-Za-z]{2,}$")
 
 
 class ScanError(RuntimeError):
@@ -122,6 +122,17 @@ def build_masscan_cmd(bin_, targets, ports="", out_path="masscan.xml", rate=1000
     return cmd
 
 
+def build_naabu_cmd(bin_, targets, ports="", out_path="naabu.json", top_ports=1000):
+    """Naabu (ProjectDiscovery) port discovery -> JSON lines. Args as a list, never a shell."""
+    _check_ports(ports)
+    cmd = [bin_, "-host", ",".join(targets), "-json", "-silent", "-o", str(out_path)]
+    if ports:
+        cmd += ["-p", ports]
+    else:
+        cmd += ["-top-ports", str(top_ports)]
+    return cmd
+
+
 def _run(cmd, on_line=None, timeout=3600, stop=None):
     """Run a command, stream combined output line by line, enforce a timeout and a stop flag."""
     try:
@@ -181,17 +192,26 @@ def _ports_from_masscan(xml_path):
     return {ip: ",".join(ps) for ip, ps in hosts.items() if ps}
 
 
-def _amass_hosts(bin_, domain, workdir, on_line, timeout, stop):
-    out = Path(workdir) / "amass.txt"
-    cmd = [bin_, "enum", "-passive", "-d", domain, "-o", str(out)]
-    _run(cmd, on_line=on_line, timeout=timeout, stop=stop)
-    hosts = []
-    if out.exists():
-        for ln in out.read_text(errors="replace").splitlines():
-            h = ln.strip()
-            if valid_target(h) and h not in hosts:
-                hosts.append(h)
-    return hosts
+def _ports_from_naabu(json_path):
+    """Parse naabu's JSON lines into {host: 'p1,p2,...'}."""
+    hosts = {}
+    try:
+        text = Path(json_path).read_text(errors="replace")
+    except OSError:
+        return hosts
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        host = rec.get("host") or rec.get("ip")
+        port = rec.get("port")
+        if host and port:
+            hosts.setdefault(str(host), []).append(str(port))
+    return {h: ",".join(ps) for h, ps in hosts.items() if ps}
 
 
 def run_scan(engine, targets, tools=None, profile="standard", ports="", extra_flags=None,
@@ -238,22 +258,19 @@ def run_scan(engine, targets, tools=None, profile="standard", ports="", extra_fl
             _run(build_nmap_cmd(nmap_bin, list(found), "custom", all_ports, extra_flags, out),
                  on_line=on_line, timeout=timeout, stop=stop)
 
-        elif engine == "amass":
-            domains = [t for t in targets if _DOMAIN.match(t)]
-            if not domains:
-                raise ScanError("amass needs at least one domain name (e.g. example.com), not an IP.")
-            hosts = []
-            for d in domains:
-                phase(f"Enumerating subdomains of {d} with amass (passive)…")
-                hosts += [h for h in _amass_hosts(bin_, d, td, on_line, timeout, stop) if h not in hosts]
-            hosts = [h for h in hosts if h not in domains] + domains
-            if not hosts:
-                raise ScanError("amass found no hosts to scan.")
+        elif engine == "naabu":
+            naabu_out = Path(td) / "naabu.json"
+            phase("Running naabu to find open ports…")
+            _run(build_naabu_cmd(bin_, targets, ports, naabu_out), on_line=on_line, timeout=timeout, stop=stop)
+            found = _ports_from_naabu(naabu_out)
+            if not found:
+                raise ScanError("naabu found no open ports on the given targets/ports.")
             nmap_bin = (tools or {}).get("nmap")
             if not nmap_bin:
-                raise ScanError("amass found hosts but nmap is needed for scanning and is not installed.")
-            phase(f"amass found {len(hosts)} host(s); running nmap -sV…")
-            _run(build_nmap_cmd(nmap_bin, hosts, profile, ports, extra_flags, out),
+                raise ScanError("naabu found ports but nmap is needed for version detection and is not installed.")
+            all_ports = ",".join(sorted({p for ps in found.values() for p in ps.split(",")}, key=int))
+            phase(f"naabu found open ports on {len(found)} host(s); running nmap -sV on ports {all_ports[:60]}…")
+            _run(build_nmap_cmd(nmap_bin, list(found), "custom", all_ports, extra_flags, out),
                  on_line=on_line, timeout=timeout, stop=stop)
         else:
             raise ScanError(f"Unknown engine: {engine}")

@@ -1,7 +1,7 @@
 """Local web UI: run a live scan OR upload a scanner file, follow progress,
 view the risk dashboard, and manage the NVD API key.
 
-Pages:  /scan (run nmap/rustscan/masscan/amass)   /upload (existing file flow)   /settings
+Pages:  /scan (run nmap/rustscan/masscan/naabu)   /upload   /tls   /nuclei   /settings
 """
 import os
 import re
@@ -10,9 +10,9 @@ import threading
 import uuid
 from datetime import datetime
 
-from flask import Flask, Response, abort, jsonify, redirect, request
+from flask import Flask, Response, abort, jsonify, redirect, request, session
 
-from . import __version__, config, report, scanner, tlsscan, tlsreport
+from . import __version__, config, report, scanner, tlsscan, tlsreport, nuclei
 from .matcher import Correlator
 from .parsers import parse_file
 from .ui import esc, page, BRAND, TAGLINE
@@ -91,14 +91,37 @@ def _is_loopback(addr):
 def create_app(nvd, exploits, allow_exploit=False):
     app = Flask(__name__)
     app.config["MAX_CONTENT_LENGTH"] = 100 * 1024 * 1024
+    app.secret_key = config.get_secret_key()          # stable -> logins survive restarts
+    app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax",
+                      PERMANENT_SESSION_LIFETIME=60 * 60 * 24 * 7)
     jobs = {}
     seq = {"n": 0}                      # monotonic order for reliable "most recent job" lookups
     lock = threading.Lock()            # NVD rate limit is shared: one correlation at a time
     csrf = secrets.token_urlsafe(24)
     tools = scanner.available_tools()
     tls_tools = tlsscan.available_tls_tools()
+    nuclei_bin = nuclei.available_nuclei()
     if not hasattr(nvd, "key_source"):
         nvd.key_source = "environment" if nvd.api_key else ""
+
+    # --- authentication (only enforced when a login has been configured) ---
+    OPEN_PATHS = {"/login", "/logout", "/whoami", "/favicon.ico"}
+
+    @app.before_request
+    def _require_login():
+        if not config.auth_enabled():
+            return None                 # no login configured -> tool runs open (localhost use)
+        if request.path in OPEN_PATHS:
+            return None
+        if session.get("user"):
+            return None
+        # Unauthenticated: JSON 401 for API/POST calls, redirect to login for page views.
+        if request.method != "GET" or request.path.startswith(("/api/", "/job", "/scan/", "/tls/", "/exploit/", "/upload/", "/report/")):
+            return jsonify(error="Not authenticated. Please log in."), 401
+        return redirect("/login?next=" + request.path)
+
+    def current_user():
+        return session.get("user") if config.auth_enabled() else None
 
     def check_csrf():
         if request.headers.get("X-CSRF-Token") != csrf:
@@ -162,7 +185,7 @@ document.addEventListener('click',async e=>{const btn=e.target.closest('[data-de
             ("nmap", "Nmap", "Service and version detection. The baseline."),
             ("rustscan", "RustScan", "Very fast port sweep, then Nmap for versions."),
             ("masscan", "Masscan", "Fastest port discovery, then Nmap for versions."),
-            ("amass", "Amass", "Find a domain's subdomains, then Nmap them."),
+            ("naabu", "Naabu", "Fast port discovery by ProjectDiscovery, then Nmap for versions."),
         ]
         radios = ""
         first = True
@@ -188,7 +211,7 @@ document.addEventListener('click',async e=>{const btn=e.target.closest('[data-de
  <form id=f>
   <div class=fld><label for=t>Targets</label>
    <textarea id=t name=targets placeholder="192.168.1.0/24   10.0.0.5   example.com"></textarea>
-   <span style="font-weight:400;color:var(--muted);font-size:12.5px">IPs, CIDR ranges or hostnames, separated by spaces, commas or new lines. Amass needs a domain.</span></div>
+   <span style="font-weight:400;color:var(--muted);font-size:12.5px">IPs, CIDR ranges or hostnames, separated by spaces, commas or new lines. Naabu's SYN mode needs root (or CAP_NET_RAW); without it it falls back to a slower connect scan.</span></div>
   <div class=fld style="margin-top:12px"><span>Scanner</span><div class=eng>{radios}</div></div>
   <div class=grid>
    <div class=fld><label for=prof>Depth</label><select id=prof name=profile>{profiles}</select></div>
@@ -382,7 +405,7 @@ findbtn.onclick=async()=>{if(!xf.files.length){xmsg.textContent='Choose a scan f
  leaves the machine (only anonymous version lookups go to NVD).</p>
  <h3 class=t style="margin-top:18px">What it does</h3>
  <ul class=steps>
- <li><b>Scan</b> a target with nmap, RustScan, Masscan or Amass, or <b>upload</b> an existing Nmap/Nessus XML.</li>
+ <li><b>Scan</b> a target with nmap, RustScan, Masscan or Naabu, or <b>upload</b> an existing Nmap/Nessus XML.</li>
  <li><b>Exact-version CVE matching</b> against NVD — a product name alone is never enough.</li>
  <li><b>Exploitability</b> from the local Metasploit and Exploit-DB databases, with Rapid7 module links, plus CISA KEV.</li>
  <li><b>Plain English</b> for every issue: what it means, who can attack, and how to fix it.</li>
@@ -403,6 +426,194 @@ findbtn.onclick=async()=>{if(!xf.files.length){xmsg.textContent='Choose a scan f
  results are guidance for a human analyst, not a guarantee; always verify before acting.</p>
 </section>"""
         return page("About", body, nav_active="about", subtitle="")
+
+    # ------------------------------------------------------------------ Nuclei
+    @app.get("/nuclei")
+    def nuclei_page():
+        installed = bool(nuclei_bin)
+        warn = ("" if installed else
+                "<div class='alert err'>Nuclei is not installed. Install it with <code>apt install nuclei</code> or "
+                "<code>go install github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest</code>, "
+                "then <code>nuclei -update-templates</code>.</div>")
+        body = f"""{EXTRA_CSS}
+<div class=cols>
+<section class="card pad">
+ {warn}
+ <form id=f>
+  <label class=drop id=drop><input type=file name=file id=file accept=".xml,.nessus" hidden required>
+   <span class=big>⇪</span><b id=fname>Drop an Nmap or Nessus XML here, or click to choose</b>
+   <span class=muted>Red Dragon finds the services, builds targets, and runs Nuclei against them.</span></label>
+  <div class=grid>
+   <div class=fld><label for=rl>Rate limit (req/s)</label><input id=rl name=rate value="150" inputmode=numeric></div>
+   <div class=fld><label>Severity</label>
+    <div class=flags style="margin-top:0">
+     <label><input type=checkbox name=severity value=critical checked> critical</label>
+     <label><input type=checkbox name=severity value=high checked> high</label>
+     <label><input type=checkbox name=severity value=medium checked> medium</label>
+     <label><input type=checkbox name=severity value=low> low</label>
+     <label><input type=checkbox name=severity value=info> info</label>
+    </div></div>
+  </div>
+  <label class=opt><input type=checkbox name=only_matched>
+   <span>Only run templates for the <b>CVEs we matched</b> (precise; needs a successful correlation first)</span></label>
+  <label class=opt><input type=checkbox id=auth name=authorized>
+   <span><b>I am authorised to test these targets.</b> Nuclei actively probes each service.</span></label>
+  <div class=row style="margin-top:16px"><button class=btn id=go type=submit {'disabled' if not installed else ''}>Run Nuclei</button>
+   <button class="btn ghost" id=stop type=button style="display:none">Stop</button></div>
+ </form>
+ <div class=prog id=prog><div id=bar></div></div><div class=msg id=msg></div><pre class=term id=term></pre>
+</section>
+<aside class="card pad">
+ <h3 class=t>How it works</h3>
+ <ol class=steps><li>Parses the services from your scan file (host, port, product, version).</li>
+ <li>Turns HTTP/HTTPS services into URLs and the rest into <code>host:port</code>.</li>
+ <li>Correlates versions to CVEs, then runs Nuclei by <b>service tags</b> (apache, nginx, ssh…) — or by the exact
+ <b>matched CVE IDs</b> if you tick the box.</li>
+ <li>CVEs Nuclei validates are marked <b>Confirmed</b> and link back to the correlation.</li></ol>
+ <h3 class=t style="margin-top:18px">Recent</h3><ul class=jobs>{recent_jobs_html()}</ul>
+</aside></div>"""
+        script = POLL_JS + """
+const f=document.getElementById('f'),file=document.getElementById('file'),drop=document.getElementById('drop'),
+ fname=document.getElementById('fname'),msg=document.getElementById('msg'),prog=document.getElementById('prog'),
+ go=document.getElementById('go'),stop=document.getElementById('stop'),term=document.getElementById('term');
+let cur=null;
+file.onchange=()=>{fname.textContent=file.files[0]?file.files[0].name:'Drop an Nmap or Nessus XML here, or click to choose'};
+['dragenter','dragover'].forEach(e=>drop.addEventListener(e,ev=>{ev.preventDefault();drop.classList.add('over')}));
+['dragleave','drop'].forEach(e=>drop.addEventListener(e,ev=>{ev.preventDefault();drop.classList.remove('over')}));
+drop.addEventListener('drop',ev=>{if(ev.dataTransfer.files.length){file.files=ev.dataTransfer.files;file.onchange()}});
+f.onsubmit=async e=>{e.preventDefault();
+ if(!file.files.length){msg.textContent='Choose a scan file first.';return}
+ if(!document.getElementById('auth').checked){msg.textContent='Please confirm you are authorised to test these targets.';return}
+ go.disabled=true;prog.style.display='block';document.getElementById('bar').style.width='4%';msg.textContent='Uploading…';term.textContent='';
+ const r=await fetch('/nuclei/run',{method:'POST',body:new FormData(f),headers:{'X-CSRF-Token':CSRF}});
+ let j={};try{j=await r.json()}catch(_){}
+ if(!r.ok){msg.textContent=j.error||('Could not start (HTTP '+r.status+')');go.disabled=false;return}
+ cur=j.job;stop.style.display='';poll(cur)};
+stop.onclick=async()=>{if(cur)await fetch('/job/'+cur+'/stop',{method:'POST',headers:{'X-CSRF-Token':CSRF}});msg.textContent='Stopping…'};
+resume('nuclei',(id)=>{cur=id;stop.style.display=''});
+"""
+        return page("Nuclei scan", body, nav_active="nuclei",
+                    subtitle="Validate findings at runtime: upload a scan, Red Dragon runs Nuclei against the services.",
+                    script=script)
+
+    @app.post("/nuclei/run")
+    def nuclei_run():
+        check_csrf()
+        if not request.form.get("authorized"):
+            return jsonify(error="Please confirm you are authorised to test these targets."), 400
+        if not nuclei_bin:
+            return jsonify(error="Nuclei is not installed on this machine."), 400
+        up = request.files.get("file")
+        if not up or not up.filename:
+            return jsonify(error="No file uploaded"), 400
+        data = up.read()
+        try:
+            fmt, services = parse_file(data)
+        except Exception as e:
+            return jsonify(error=f"Could not read this file as XML: {e}"), 400
+        if not services:
+            return jsonify(error=f"Read the {fmt} XML but found no services to test."), 400
+        severity = [s for s in request.form.getlist("severity") if s in ("critical", "high", "medium", "low", "info")]
+        rate = request.form.get("rate", "").strip()
+        rate = int(rate) if rate.isdigit() else None
+        only_matched = bool(request.form.get("only_matched"))
+        targets = nuclei.build_targets(services)
+        if not targets:
+            return jsonify(error="No usable targets (host:port) were built from that file."), 400
+        name = f"nuclei: {up.filename}"
+        jid, job = new_job("nuclei", name, total=len(targets), message=f"Preparing {len(targets)} target(s)…")
+        job["nuclei"] = True
+
+        def run():
+            try:
+                job["state"] = "running"
+                # Correlate first so we know which CVEs to confirm / optionally target.
+                job["message"] = "Correlating versions to CVEs…"
+                with lock:
+                    findings, summary = Correlator(nvd, exploits).correlate(services)
+                matched_cves = {f.cve_id for f in findings}
+                cve_ids = matched_cves if only_matched else None
+                if only_matched and not cve_ids:
+                    job.update(state="error", message="No matched CVEs to test. Run without 'only matched', "
+                                                      "or check your NVD key / connectivity.")
+                    return
+
+                def on_phase(t):
+                    job["state"] = "scanning"
+                    job["message"] = t
+
+                def on_line(ln):
+                    job["tail"] = (job["tail"] + "\n" + ln).strip()[-1500:]
+
+                tags = nuclei.tags_for_services(services) if not only_matched else None
+                nfindings = nuclei.run_nuclei([t[0] for t in targets], bin_=nuclei_bin, severity=severity or None,
+                                              rate=rate, tags=tags, cve_ids=cve_ids,
+                                              on_phase=on_phase, on_line=on_line, timeout=1800,
+                                              stop=lambda: job["stop"])
+                nuclei.annotate_confirmed(nfindings, matched_cves)
+                job.update(state="done", nuclei_findings=nfindings, services=services,
+                           meta=nuclei.meta_for(len(targets)), message="Done")
+            except scanner.ScanError as e:
+                job.update(state="error", message=str(e))
+            except Exception as e:
+                job.update(state="error", message=f"Unexpected error: {e}")
+
+        threading.Thread(target=run, daemon=True).start()
+        return jsonify(job=jid)
+
+    # ------------------------------------------------------------------ auth
+    @app.get("/whoami")
+    def whoami():
+        return jsonify(user=current_user(), auth=config.auth_enabled())
+
+    def _safe_next(nxt):
+        return nxt if (nxt or "").startswith("/") and not (nxt or "").startswith("//") else "/scan"
+
+    def _login_page(error="", nxt="/scan"):
+        err = f"<div class='alert err' style='margin:0 0 14px'>{esc(error)}</div>" if error else ""
+        body = f"""{EXTRA_CSS}
+<style>.loginwrap{{min-height:60vh;display:grid;place-items:center}}
+.logincard{{width:100%;max-width:360px}}
+.logincard .brandrow{{font-size:22px;font-weight:800;display:flex;align-items:center;gap:8px;margin-bottom:4px}}
+.logincard label{{display:block;font-size:13px;font-weight:600;color:var(--ink2);margin-top:12px}}
+.logincard input{{width:100%;padding:10px 12px;border-radius:10px;border:1px solid var(--line);background:var(--surface);color:var(--ink);font:inherit;margin-top:5px}}
+.logincard .btn{{width:100%;margin-top:18px;justify-content:center}}</style>
+<div class=loginwrap><form class="card pad logincard" method="post" action="/login">
+ <div class=brandrow><span>🐉</span> Red Dragon</div>
+ <div style="color:var(--muted);font-size:13px;margin-bottom:14px">Sign in to continue</div>
+ {err}
+ <input type=hidden name=csrf value="{esc(csrf)}">
+ <input type=hidden name=next value="{esc(nxt)}">
+ <label>Username<input name=username autocomplete=username autofocus></label>
+ <label>Password<input name=password type=password autocomplete=current-password></label>
+ <button class=btn type=submit>Log in</button>
+</form></div>"""
+        return page("Sign in", body, nav=False, subtitle="")
+
+    @app.get("/login")
+    def login_form():
+        if not config.auth_enabled() or session.get("user"):
+            return redirect("/scan")
+        return _login_page(nxt=_safe_next(request.args.get("next")))
+
+    @app.post("/login")
+    def login_submit():
+        if not config.auth_enabled():
+            return redirect("/scan")
+        nxt = _safe_next(request.form.get("next"))
+        if request.form.get("csrf") != csrf:
+            return _login_page("Session expired, please try again.", nxt), 400
+        user = (request.form.get("username") or "").strip()
+        if config.verify_auth(user, request.form.get("password") or ""):
+            session.permanent = True
+            session["user"] = user
+            return redirect(nxt)
+        return _login_page("Incorrect username or password.", nxt), 401
+
+    @app.get("/logout")
+    def logout():
+        session.clear()
+        return redirect("/login")
 
     # ------------------------------------------------------------------ settings
     @app.get("/settings")
@@ -443,7 +654,7 @@ findbtn.onclick=async()=>{if(!xf.files.length){xmsg.textContent='Choose a scan f
  <li>Paste it here and press <b>Test and save</b>.</li></ol>
  <h3 class=t style="margin-top:18px">Scanners detected</h3><ul class=jobs style="gap:6px">{installed}</ul>
  <p style="color:var(--muted);font-size:12.5px;margin-top:8px">Install more with
- <code>sudo apt install nmap rustscan masscan amass</code> (names vary by distro).</p>
+ <code>sudo apt install nmap rustscan masscan naabu nuclei</code> (names vary by distro).</p>
 </aside></div>"""
         script = token_js() + """
 const k=document.getElementById('k'),msg=document.getElementById('msg');
@@ -728,6 +939,9 @@ document.getElementById('del').onclick=()=>{if(confirm('Remove the saved NVD API
         if j.get("tls"):
             links = f"<div class=row style='margin-top:14px'>{dl}</div>"
             return tlsreport.to_html(j["findings"], j["summaries"], j["meta"], nav=True, extra_links=links)
+        if j.get("nuclei"):
+            links = f"<div class=row style='margin-top:14px'>{dl}</div>"
+            return nuclei.to_html(j["nuclei_findings"], j["services"], j["meta"], nav=True, extra_links=links)
         if j.get("xml"):
             dl += f"<a class='btn ghost' href='/report/{jid}.xml'>⬇ Scan XML</a>"
         inv = f"<a class='btn' href='/report/{jid}/inventory'>▦ Hosts &amp; services</a>"
@@ -752,6 +966,8 @@ document.getElementById('del').onclick=()=>{if(confirm('Remove the saved NVD API
         j = get_job(jid)
         if j.get("tls"):
             return download(jid, "json", "application/json", tlsreport.to_json(j["findings"], j["summaries"], j["meta"]))
+        if j.get("nuclei"):
+            return download(jid, "json", "application/json", nuclei.to_json(j["nuclei_findings"], j["services"], j["meta"]))
         return download(jid, "json", "application/json", report.to_json(j["findings"], j["summary"], j["meta"]))
 
     @app.get("/report/<jid>.csv")
@@ -759,6 +975,8 @@ document.getElementById('del').onclick=()=>{if(confirm('Remove the saved NVD API
         j = get_job(jid)
         if j.get("tls"):
             return download(jid, "csv", "text/csv", tlsreport.to_csv(j["findings"]))
+        if j.get("nuclei"):
+            return download(jid, "csv", "text/csv", nuclei.to_csv(j["nuclei_findings"]))
         return download(jid, "csv", "text/csv", report.to_csv(j["findings"]))
 
     @app.get("/report/<jid>.html")
@@ -766,6 +984,8 @@ document.getElementById('del').onclick=()=>{if(confirm('Remove the saved NVD API
         j = get_job(jid)
         if j.get("tls"):
             return download(jid, "html", "text/html", tlsreport.to_html(j["findings"], j["summaries"], j["meta"]))
+        if j.get("nuclei"):
+            return download(jid, "html", "text/html", nuclei.to_html(j["nuclei_findings"], j["services"], j["meta"]))
         return download(jid, "html", "text/html", report.to_html(j["findings"], j["summary"], j["meta"]))
 
     @app.get("/report/<jid>.xml")

@@ -164,11 +164,19 @@ BRAND = "Red Dragon"
 TAGLINE = "CVE Correlation Scanner"
 
 
+AUTH_JS = """
+(function(){try{fetch('/whoami').then(r=>r.json()).then(j=>{
+ if(!j||!j.auth||!j.user)return;const links=document.querySelector('.nav .links');if(!links)return;
+ const a=document.createElement('a');a.href='/logout';a.textContent='\\u23fb '+j.user;a.title='Log out';
+ a.style.cssText='background:rgba(255,255,255,.12)';links.appendChild(a);})}catch(e){}})();
+"""
+
+
 def page(title, body, nav_active="", nav=True, subtitle="", hero_extra="", extra_head="", script=""):
     links = ""
     if nav:
         items = [("scan", "/scan", "Scan"), ("upload", "/upload", "Upload"), ("tls", "/tls", "SSL/TLS"),
-                 ("exploit", "/exploit", "Exploit"),
+                 ("nuclei", "/nuclei", "Nuclei"), ("exploit", "/exploit", "Exploit"),
                  ("about", "/about", "About"), ("settings", "/settings", "Settings")]
         links = "<div class=links>" + "".join(
             f"<a class='{'on' if k == nav_active else ''}' href='{h}'>{esc(t)}</a>" for k, h, t in items) + "</div>"
@@ -177,4 +185,4 @@ def page(title, body, nav_active="", nav=True, subtitle="", hero_extra="", extra
 <style>{CSS}</style>{extra_head}</head><body>
 <header class=hero><nav class=nav><span class=brand><i>🐉</i>{esc(BRAND)}<span class=tagline>{esc(TAGLINE)}</span></span>{links}</nav>
 <div class=hero-body><h1>{esc(title)}</h1>{f'<p>{subtitle}</p>' if subtitle else ''}{hero_extra}</div></header>
-<main class=wrap>{body}</main><div id=tip></div><script>{TIP_JS}{script}</script></body></html>"""
+<main class=wrap>{body}</main><div id=tip></div><script>{TIP_JS}{AUTH_JS}{script}</script></body></html>"""

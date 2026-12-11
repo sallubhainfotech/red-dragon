@@ -44,9 +44,10 @@ python3 run.py scanrun 10.0.0.0/24 --engine nmap --yes-i-am-authorized   # live 
 python3 run.py tlsscan 10.0.0.5:443 --engine sslscan --yes-i-am-authorized
 ```
 
-**External tools** (optional, auto-detected when present): `nmap`, `rustscan`, `masscan`, `amass` for live scanning;
-`sslscan`, `testssl.sh` for the SSL/TLS page; `metasploit-framework`, `exploitdb` for exploitability data and the
-Metasploit workbench. Red Dragon runs fine without them — those features simply stay disabled until the tool is installed.
+**External tools** (optional, auto-detected when present): `nmap`, `rustscan`, `masscan`, `naabu` for live scanning;
+`sslscan`, `testssl.sh` for the SSL/TLS page; `nuclei` for runtime validation; `metasploit-framework`, `exploitdb` for
+exploitability data and the Metasploit workbench. Red Dragon runs fine without them — those features simply stay disabled
+until the tool is installed. (Naabu and Nuclei also need Go 1.21+ and libpcap — see their sections below.)
 
 **On a VPS**, reach the web UI through an SSH tunnel rather than binding to a public address:
 ```bash
@@ -126,6 +127,25 @@ On a VPS, reach the web UI through an SSH tunnel (`ssh -L 5000:127.0.0.1:5000 ro
 * Stored in `~/.config/cvecorr/config.json` with permissions 600. Priority: `--api-key` flag, then the
   `NVD_API_KEY` environment variable, then the saved key.
 
+## Authentication (optional login)
+
+The web UI runs **open by default** (intended for localhost / SSH-tunnel use). To put it behind a login — useful on a
+shared box or a VPS — set a user:
+
+```bash
+python3 run.py user --set dexter      # prompts for a password (min 6 chars)
+python3 run.py user                   # show whether a login is set
+python3 run.py user --disable         # go back to open mode
+```
+
+Once a user is set, every page and API call requires signing in at **`/login`**, and a **Logout** link appears in the
+nav. Sessions are cookie-based and **persist across page navigation and server restarts** (the session secret is stored
+in the config file), so you stay logged in as you move between Scan / SSL/TLS / Exploit / etc. Passwords are stored as a
+PBKDF2-SHA256 hash (200k rounds) with a per-user salt — never in plain text. Logins and API calls are also CSRF-protected.
+
+> Authentication is a convenience gate, not a hardened multi-user system. Still bind to `127.0.0.1` and reach a remote
+> instance over an SSH tunnel; don't expose the UI directly to the internet.
+
 ## SSL/TLS scanner
 
 The **SSL/TLS** page (and `tlsscan` on the CLI) checks endpoints for weak protocols, weak ciphers, known TLS
@@ -180,10 +200,20 @@ cvecorr can drive a scanner for you and feed the result straight into the report
 | **nmap** | nmap | Service/version scan (`-sV`) → Nmap XML. The baseline. |
 | **rustscan** | rustscan + nmap | Very fast port sweep, hands the open ports to nmap for versions. |
 | **masscan** | masscan + nmap | Fastest port discovery, then nmap `-sV` on just the ports found. |
-| **amass** | amass + nmap | Passive subdomain enumeration of a domain, then nmap on the hosts. |
+| **naabu** | naabu + nmap | Fast port discovery (ProjectDiscovery), then nmap `-sV` on just the ports found. |
 
-Install what you want (Kali: `sudo apt install nmap rustscan masscan amass`; names vary by distro). The **Scan** page and
+Install what you want (Kali: `sudo apt install nmap rustscan masscan`; names vary by distro). The **Scan** page and
 the **Settings** page both show which engines are detected.
+
+**Naabu prerequisites:** Naabu needs **Go 1.21+**, **libpcap** (`libpcap-dev` on Linux, Npcap on Windows) and **nmap**.
+```bash
+sudo apt install naabu                 # Kali, if packaged
+# or build it:
+sudo apt install golang libpcap-dev
+go install -v github.com/projectdiscovery/naabu/v2/cmd/naabu@latest
+export PATH=$PATH:$HOME/go/bin          # add to ~/.zshrc or ~/.bashrc
+```
+Naabu's SYN scan needs **root or `CAP_NET_RAW`**; without it, it falls back to a slower connect scan (the Scan page notes this).
 
 **In the browser:** open the **Scan** page, enter targets (IPs, CIDR ranges or hostnames), pick the engine and depth,
 tick *I am authorised to scan these targets*, and press **Start scan**. You can download the raw scan XML from the report.
@@ -193,7 +223,29 @@ tick *I am authorised to scan these targets*, and press **Start scan**. You can 
 ```bash
 python3 run.py scanrun 192.168.56.0/24 --engine nmap --profile standard --yes-i-am-authorized
 python3 run.py scanrun 10.0.0.5 --engine rustscan --save-xml scan.xml --yes-i-am-authorized
-python3 run.py scanrun example.com --engine amass --yes-i-am-authorized      # subdomains, then nmap
+python3 run.py scanrun 192.168.56.0/24 --engine naabu --yes-i-am-authorized   # discover ports, then nmap -sV
+```
+
+## Nuclei scan (runtime validation)
+
+The **Nuclei** page uses [Nuclei](https://github.com/projectdiscovery/nuclei) to actively confirm findings. Upload an
+Nmap or Nessus XML and Red Dragon:
+
+1. parses the services (host, port, product, version),
+2. turns HTTP/HTTPS services into URLs and the rest into `host:port`,
+3. correlates versions to CVEs, then runs Nuclei by **service tags** (apache, nginx, ssh, ftp…) — or, if you tick the
+   box, **only the templates for the CVE IDs it matched**,
+4. marks any CVE that Nuclei validates as **Confirmed**, linking it back to the correlation.
+
+Options: severity filter, rate limit, and "only templates for CVEs we matched". The page needs the login (if set), is
+CSRF-protected, requires the *I am authorised* checkbox, and streams progress like the Scan page. Results table: template
+ID, name, severity, host:port, matched-at, CVE, Confirmed.
+
+**Install Nuclei:**
+```bash
+sudo apt install nuclei
+# or:  go install -v github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest
+nuclei -update-templates
 ```
 
 `--yes-i-am-authorized` is required: cvecorr will not scan without it. Targets are validated (IP/CIDR/hostname only)
@@ -250,11 +302,12 @@ cvecorr/explain.py     plain-English title, summary, who can attack, how to fix
 cvecorr/report.py      console / HTML dashboard / JSON / CSV
 cvecorr/ui.py          shared styles for the dashboard and web pages
 cvecorr/config.py      saved NVD API key
-cvecorr/scanner.py     run nmap/rustscan/masscan/amass -> Nmap XML (safe arg lists)
+cvecorr/scanner.py     run nmap/rustscan/masscan/naabu -> Nmap XML (safe arg lists)
+cvecorr/nuclei.py      run nuclei against parsed services, confirm matched CVEs
 cvecorr/tlsscan.py     run sslscan/testssl.sh -> SSL/TLS findings (impact + fix)
 cvecorr/tlsreport.py   SSL/TLS dashboard / JSON / CSV
 cvecorr/ui.py          shared styles, branding and navigation
-cvecorr/web.py         Flask UI: Scan, Upload, SSL/TLS, About, Settings
+cvecorr/web.py         Flask UI: Scan, Upload, SSL/TLS, Nuclei, Exploit, About, Settings (+ login)
 tests/                 offline tests: python3 -m unittest discover -s tests -v
 ```
 

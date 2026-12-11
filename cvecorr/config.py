@@ -4,10 +4,15 @@ Key lookup order:  --api-key flag  >  NVD_API_KEY environment variable  >  saved
 Config file: ~/.config/cvecorr/config.json (Linux/macOS) or %APPDATA%\\cvecorr\\config.json (Windows),
 written with owner-only permissions (600).
 """
+import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 from pathlib import Path
+
+_PBKDF2_ROUNDS = 200_000
 
 
 def config_path() -> Path:
@@ -75,3 +80,59 @@ def mask(key: str) -> str:
     if not key:
         return ""
     return ("•" * 8) + key[-4:]
+
+
+# --------------------------------------------------------------- web auth
+def get_secret_key() -> str:
+    """Stable Flask session secret, persisted so logins survive restarts."""
+    data = load()
+    k = data.get("secret_key")
+    if not k:
+        k = secrets.token_hex(32)
+        data["secret_key"] = k
+        _write(data)
+    return k
+
+
+def _hash_password(password: str, salt: str) -> str:
+    return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt), _PBKDF2_ROUNDS).hex()
+
+
+def set_auth(username: str, password: str):
+    """Store a web-login user (PBKDF2-SHA256). Enables the login page."""
+    salt = secrets.token_hex(16)
+    data = load()
+    data["auth"] = {"user": username.strip(), "salt": salt,
+                    "hash": _hash_password(password, salt), "rounds": _PBKDF2_ROUNDS}
+    _write(data)
+
+
+def get_auth():
+    return load().get("auth")
+
+
+def auth_enabled() -> bool:
+    return bool(get_auth())
+
+
+def clear_auth():
+    data = load()
+    changed = data.pop("auth", None) is not None
+    if changed:
+        _write(data)
+    return changed
+
+
+def verify_auth(username: str, password: str) -> bool:
+    a = get_auth()
+    if not a:
+        return False
+    try:
+        expected = a["hash"]
+        got = hashlib.pbkdf2_hmac("sha256", (password or "").encode("utf-8"),
+                                  bytes.fromhex(a["salt"]), a.get("rounds", _PBKDF2_ROUNDS)).hex()
+    except (KeyError, ValueError):
+        return False
+    user_ok = hmac.compare_digest(username or "", a.get("user", ""))
+    pass_ok = hmac.compare_digest(got, expected)
+    return user_ok and pass_ok

@@ -200,7 +200,43 @@ def cmd_check(args):
         print(f"NVD API     : unreachable ({e})")
     print(f"Metasploit  : {exploits.msf_path if exploits.msf_loaded else 'NOT found'}")
     print(f"Exploit-DB  : {exploits.edb_path if exploits.edb_loaded else 'NOT found'}")
+
+    import shutil
+    import subprocess
+    # Scanners
+    for name in ("nmap", "rustscan", "masscan", "naabu"):
+        print(f"{name:<12}: {shutil.which(name) or 'NOT found'}")
+    # SSL/TLS
+    for name in ("sslscan", "testssl.sh", "testssl"):
+        p = shutil.which(name)
+        if p:
+            print(f"{name:<12}: {p}")
+            break
+    else:
+        print(f"{'sslscan':<12}: NOT found  (also tried testssl.sh)")
+    # Naabu/Nuclei prerequisites
+    go = shutil.which("go")
+    go_ver = ""
+    if go:
+        try:
+            go_ver = "  " + subprocess.run([go, "version"], capture_output=True, text=True, timeout=5).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            go_ver = ""
+    print(f"{'Go':<12}: {(go + go_ver) if go else 'NOT found  (Naabu/Nuclei need Go 1.21+ to build)'}")
+    libpcap = _has_libpcap()
+    print(f"{'libpcap':<12}: {'found' if libpcap else 'NOT found  (Linux: apt install libpcap-dev; Windows: Npcap)'}")
+    print(f"{'nuclei':<12}: {shutil.which('nuclei') or 'NOT found  (apt install nuclei, or go install …/nuclei/v3)'}")
     return 0
+
+
+def _has_libpcap():
+    import ctypes.util
+    import os
+    if ctypes.util.find_library("pcap"):
+        return True
+    return any(os.path.exists(p) for p in (
+        "/usr/lib/x86_64-linux-gnu/libpcap.so", "/usr/lib/libpcap.so",
+        "/usr/lib/x86_64-linux-gnu/libpcap.a", "/usr/local/lib/libpcap.so"))
 
 
 def cmd_key(args):
@@ -217,6 +253,30 @@ def cmd_key(args):
     print(f"Current key: {config.mask(key) or 'none'}{'  (from ' + source + ')' if source else ''}")
     if os.environ.get("NVD_API_KEY") and (args.set or args.remove):
         print("Note: NVD_API_KEY is set in your environment and takes priority over the saved key.")
+    return 0
+
+
+def cmd_user(args):
+    import getpass
+    if args.disable:
+        print("Web login disabled." if config.clear_auth() else "No web login was set.")
+        return 0
+    if args.set:
+        pw = args.password
+        if not pw:
+            pw = getpass.getpass("Password: ")
+            if pw != getpass.getpass("Confirm password: "):
+                log("Passwords did not match.")
+                return 2
+        if len(pw) < 6:
+            log("Password must be at least 6 characters.")
+            return 2
+        config.set_auth(args.set, pw)
+        print(f"Web login set for user '{args.set}'. The UI now requires sign-in.")
+        return 0
+    a = config.get_auth()
+    print(f"Web login: {'enabled for user ' + a['user'] if a else 'not set (UI runs open)'}")
+    print("Set one with:  python3 run.py user --set USERNAME")
     return 0
 
 
@@ -238,7 +298,7 @@ def main(argv=None):
     common(s)
     s.set_defaults(func=cmd_scan)
 
-    r = sub.add_parser("scanrun", help="run a scanner (nmap/rustscan/masscan/amass) then correlate")
+    r = sub.add_parser("scanrun", help="run a scanner (nmap/rustscan/masscan/naabu) then correlate")
     r.add_argument("targets", nargs="+", help="IPs, CIDR ranges or hostnames")
     r.add_argument("--engine", default="nmap", choices=list(scanner.ENGINES))
     r.add_argument("--profile", default="standard", choices=["quick", "standard", "full", "custom"])
@@ -291,6 +351,13 @@ def main(argv=None):
     g.add_argument("--set", metavar="KEY", help="save this key")
     g.add_argument("--remove", action="store_true", help="delete the saved key")
     k.set_defaults(func=cmd_key)
+
+    u = sub.add_parser("user", help="manage the web UI login (set/disable/show)")
+    ug = u.add_mutually_exclusive_group()
+    ug.add_argument("--set", metavar="USERNAME", help="create/replace the login user (prompts for a password)")
+    ug.add_argument("--disable", action="store_true", help="remove the login (UI runs open again)")
+    u.add_argument("--password", help="password for --set (otherwise prompted; prompting is safer)")
+    u.set_defaults(func=cmd_user)
 
     c = sub.add_parser("check", help="check API key, NVD reachability and local exploit DBs")
     common(c)
