@@ -167,7 +167,9 @@ TAGLINE = "CVE Correlation Scanner"
 AUTH_JS = """
 (function(){try{fetch('/whoami').then(r=>r.json()).then(j=>{
  if(!j||!j.auth||!j.user)return;const links=document.querySelector('.nav .links');if(!links)return;
- const a=document.createElement('a');a.href='/logout';a.textContent='\\u23fb '+j.user;a.title='Log out';
+ const role=j.role==='admin'?' \\u2605':'';
+ const a=document.createElement('a');a.href='/logout';a.textContent='\\u23fb '+j.user+role;
+ a.title='Log out ('+(j.role||'user')+')';
  a.style.cssText='background:rgba(255,255,255,.12)';links.appendChild(a);})}catch(e){}})();
 """
 

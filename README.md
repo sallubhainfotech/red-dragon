@@ -117,8 +117,9 @@ python3 run.py scan target.xml --min-cvss 7 --only-exploitable
 python3 run.py web                                    # open http://127.0.0.1:5000
 ```
 
-On a VPS, reach the web UI through an SSH tunnel (`ssh -L 5000:127.0.0.1:5000 root@VPS`) rather than
-`--host 0.0.0.0`: the page has no login.
+On a VPS, reach the web UI through an SSH tunnel (`ssh -L 5000:127.0.0.1:5000 root@VPS`) rather than binding
+`--host 0.0.0.0`. The UI requires a login by default (default admin `redadmin`/`redadmin`, changed on first sign-in —
+see **Authentication & users** below), but a tunnel is still the safe way to reach a remote instance.
 
 ## NVD API key
 
@@ -128,21 +129,43 @@ On a VPS, reach the web UI through an SSH tunnel (`ssh -L 5000:127.0.0.1:5000 ro
 * Stored in `~/.config/cvecorr/config.json` with permissions 600. Priority: `--api-key` flag, then the
   `NVD_API_KEY` environment variable, then the saved key.
 
-## Authentication (optional login)
+## Authentication & users
 
-The web UI runs **open by default** (intended for localhost / SSH-tunnel use). To put it behind a login — useful on a
-shared box or a VPS — set a user:
+The web UI **requires a login by default**. On first `python3 run.py web` it seeds a default admin:
 
-```bash
-python3 run.py user --set dexter      # prompts for a password (min 6 chars)
-python3 run.py user                   # show whether a login is set
-python3 run.py user --disable         # go back to open mode
+```
+username: redadmin
+password: redadmin
 ```
 
-Once a user is set, every page and API call requires signing in at **`/login`**, and a **Logout** link appears in the
+You are **prompted to set a new password** the first time you sign in — the tool stays locked until you do. After that
+you land on the full workbench.
+
+**Roles**
+
+| Role    | Can do |
+|---------|--------|
+| `user`  | Run scans (Scan / Upload / SSL-TLS / Nuclei), view and download reports, change **their own** password |
+| `admin` | Everything a user can, **plus** add/remove users, assign roles, and manage the NVD API key |
+
+**Managing users** — admins do it in **Settings**: a *Users* table (add a user with a role of `user` or `admin`, remove
+users) and a *Your password* card (change password with confirmation). New users get a one-time password and must set
+their own on first login. The same is available from the CLI:
+
+```bash
+python3 run.py user --set alice --role user      # create/replace a user (prompts for a password)
+python3 run.py user --set bob --role admin       # create an admin
+python3 run.py user --delete alice               # remove a user
+python3 run.py user                              # list users and status
+python3 run.py user --disable                    # turn the login OFF (UI runs open again)
+python3 run.py user --enable                     # turn the login back ON (re-seeds redadmin if empty)
+```
+
+Every page and API call requires signing in at **`/login`**, and a **Logout** link (with a ★ for admins) appears in the
 nav. Sessions are cookie-based and **persist across page navigation and server restarts** (the session secret is stored
-in the config file), so you stay logged in as you move between Scan / SSL/TLS / Exploit / etc. Passwords are stored as a
-PBKDF2-SHA256 hash (200k rounds) with a per-user salt — never in plain text. Logins and API calls are also CSRF-protected.
+in the config file), so you stay logged in as you move between Scan / SSL/TLS / Nuclei / Exploit. Passwords are stored as
+a PBKDF2-SHA256 hash (200k rounds) with a per-user salt — never in plain text. Logins, user management and API calls are
+all CSRF-protected.
 
 > Authentication is a convenience gate, not a hardened multi-user system. Still bind to `127.0.0.1` and reach a remote
 > instance over an SSH tunnel; don't expose the UI directly to the internet.

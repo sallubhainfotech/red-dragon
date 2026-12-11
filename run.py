@@ -175,6 +175,14 @@ def cmd_web(args):
     if allow_exploit and args.host not in ("127.0.0.1", "localhost", "::1"):
         log("[!] Refusing --allow-exploit with a non-loopback --host. Bind to 127.0.0.1 and use an SSH tunnel.")
         return 2
+    # Authentication is on by default: seed the redadmin/redadmin admin on first run.
+    if config.auth_enabled():
+        if config.ensure_default_user():
+            log("[+] Login enabled. Default admin: redadmin / redadmin (you'll be asked to change it on first sign-in).")
+        else:
+            log("[+] Login enabled. Sign in on the web page (disable with: python3 run.py user --disable).")
+    else:
+        log("[!] Login is DISABLED — the web UI runs open. Enable it with: python3 run.py user --enable")
     app = create_app(nvd, exploits, allow_exploit=allow_exploit)
     log(f"[+] Open http://{args.host}:{args.port}/ in your browser")
     if allow_exploit:
@@ -259,9 +267,24 @@ def cmd_key(args):
 def cmd_user(args):
     import getpass
     if args.disable:
-        print("Web login disabled." if config.clear_auth() else "No web login was set.")
+        config.disable_auth()
+        print("Web login disabled — the UI runs open. Re-enable with: python3 run.py user --enable")
         return 0
+    if args.enable:
+        seeded = config.enable_auth()
+        if seeded:
+            print("Web login enabled. Default admin: redadmin / redadmin (change it on first sign-in).")
+        else:
+            print("Web login enabled. Existing users are active again.")
+        return 0
+    if args.delete:
+        if config.delete_user(args.delete):
+            print(f"Removed user '{args.delete}'.")
+            return 0
+        log(f"No such user: {args.delete}")
+        return 2
     if args.set:
+        role = args.role if args.role in config.ROLES else "user"
         pw = args.password
         if not pw:
             pw = getpass.getpass("Password: ")
@@ -271,12 +294,25 @@ def cmd_user(args):
         if len(pw) < 6:
             log("Password must be at least 6 characters.")
             return 2
-        config.set_auth(args.set, pw)
-        print(f"Web login set for user '{args.set}'. The UI now requires sign-in.")
+        existed = config.get_user(args.set) is not None
+        config.add_user(args.set, pw, role=role, must_change=bool(args.must_change))
+        verb = "updated" if existed else "created"
+        print(f"User '{args.set}' {verb} as {role}. The UI requires sign-in.")
         return 0
-    a = config.get_auth()
-    print(f"Web login: {'enabled for user ' + a['user'] if a else 'not set (UI runs open)'}")
-    print("Set one with:  python3 run.py user --set USERNAME")
+    # No action: list users / status.
+    if config.auth_disabled():
+        print("Web login: DISABLED (UI runs open). Enable with: python3 run.py user --enable")
+        return 0
+    users = config.users()
+    if not users:
+        print("Web login: ENABLED (default). On first `python3 run.py web` the admin "
+              "redadmin / redadmin is created (change it on first sign-in).")
+        return 0
+    print("Web login: ENABLED")
+    for u in users:
+        flag = "  ⚠ temp password" if u.get("must_change") else ""
+        print(f"  - {u['user']}  [{u.get('role', 'user')}]{flag}")
+    print("Add one with:  python3 run.py user --set USERNAME --role user|admin")
     return 0
 
 
@@ -352,11 +388,17 @@ def main(argv=None):
     g.add_argument("--remove", action="store_true", help="delete the saved key")
     k.set_defaults(func=cmd_key)
 
-    u = sub.add_parser("user", help="manage the web UI login (set/disable/show)")
+    u = sub.add_parser("user", help="manage web UI logins (add/remove users, roles, enable/disable)")
     ug = u.add_mutually_exclusive_group()
-    ug.add_argument("--set", metavar="USERNAME", help="create/replace the login user (prompts for a password)")
-    ug.add_argument("--disable", action="store_true", help="remove the login (UI runs open again)")
+    ug.add_argument("--set", metavar="USERNAME", help="create/replace a user (prompts for a password)")
+    ug.add_argument("--delete", metavar="USERNAME", help="remove a user")
+    ug.add_argument("--disable", action="store_true", help="turn the login off (UI runs open again)")
+    ug.add_argument("--enable", action="store_true", help="turn the login on (seeds redadmin/redadmin if empty)")
+    u.add_argument("--role", choices=("admin", "user"), default="user",
+                   help="role for --set: admin (full access, manage users) or user (scan + reports). Default: user")
     u.add_argument("--password", help="password for --set (otherwise prompted; prompting is safer)")
+    u.add_argument("--must-change", action="store_true",
+                   help="force the user to set a new password on first login")
     u.set_defaults(func=cmd_user)
 
     c = sub.add_parser("check", help="check API key, NVD reachability and local exploit DBs")

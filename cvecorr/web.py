@@ -112,24 +112,46 @@ def create_app(nvd, exploits, allow_exploit=False):
     if not hasattr(nvd, "key_source"):
         nvd.key_source = "environment" if nvd.api_key else ""
 
-    # --- authentication (only enforced when a login has been configured) ---
+    # --- authentication (enabled by default; disable with `run.py user --disable`) ---
     OPEN_PATHS = {"/login", "/logout", "/whoami", "/favicon.ico"}
+    # Paths still reachable while a user is forced to change their password.
+    PWCHANGE_PATHS = {"/settings", "/api/password", "/logout", "/whoami", "/favicon.ico"}
+
+    def _is_api(path):
+        return request.method != "GET" or path.startswith(
+            ("/api/", "/job", "/scan/", "/tls/", "/nuclei/", "/exploit/", "/upload/", "/report/"))
 
     @app.before_request
     def _require_login():
         if not config.auth_enabled():
-            return None                 # no login configured -> tool runs open (localhost use)
+            return None                 # login disabled -> tool runs open (localhost use)
         if request.path in OPEN_PATHS:
             return None
-        if session.get("user"):
-            return None
-        # Unauthenticated: JSON 401 for API/POST calls, redirect to login for page views.
-        if request.method != "GET" or request.path.startswith(("/api/", "/job", "/scan/", "/tls/", "/exploit/", "/upload/", "/report/")):
-            return jsonify(error="Not authenticated. Please log in."), 401
-        return redirect("/login?next=" + request.path)
+        if not session.get("user"):
+            # Unauthenticated: JSON 401 for API/POST calls, redirect to login for page views.
+            if _is_api(request.path):
+                return jsonify(error="Not authenticated. Please log in."), 401
+            return redirect("/login?next=" + request.path)
+        # Logged in but must change the seeded/temporary password first.
+        if session.get("must_change") and request.path not in PWCHANGE_PATHS:
+            if _is_api(request.path):
+                return jsonify(error="Please change your password before continuing."), 403
+            return redirect("/settings?pw=1")
+        return None
 
     def current_user():
         return session.get("user") if config.auth_enabled() else None
+
+    def current_role():
+        return session.get("role") if config.auth_enabled() else None
+
+    def is_admin():
+        # When auth is off the tool is open (single local operator) -> treat as full access.
+        return (not config.auth_enabled()) or session.get("role") == "admin"
+
+    def require_admin():
+        if not is_admin():
+            abort(403)
 
     def check_csrf():
         if request.headers.get("X-CSRF-Token") != csrf:
@@ -592,13 +614,19 @@ resume('nuclei',(id)=>{cur=id;stop.style.display=''});
     # ------------------------------------------------------------------ auth
     @app.get("/whoami")
     def whoami():
-        return jsonify(user=current_user(), auth=config.auth_enabled())
+        return jsonify(user=current_user(), role=current_role(), auth=config.auth_enabled(),
+                       must_change=bool(session.get("must_change")))
 
     def _safe_next(nxt):
         return nxt if (nxt or "").startswith("/") and not (nxt or "").startswith("//") else "/scan"
 
     def _login_page(error="", nxt="/scan"):
         err = f"<div class='alert err' style='margin:0 0 14px'>{esc(error)}</div>" if error else ""
+        du = config.get_user(config.DEFAULT_USER)
+        hint = ("<div class='alert warn' style='margin:0 0 14px'>🔑 <div>First time here? Sign in with "
+                "<b>redadmin</b> / <b>redadmin</b> — you'll be asked to set a new password.</div></div>"
+                if du and du.get("must_change") else "")
+        err = hint + err
         body = f"""{EXTRA_CSS}
 <style>.loginwrap{{min-height:60vh;display:grid;place-items:center}}
 .logincard{{width:100%;max-width:360px}}
@@ -632,16 +660,104 @@ resume('nuclei',(id)=>{cur=id;stop.style.display=''});
         if request.form.get("csrf") != csrf:
             return _login_page("Session expired, please try again.", nxt), 400
         user = (request.form.get("username") or "").strip()
-        if config.verify_auth(user, request.form.get("password") or ""):
+        u = config.verify_user(user, request.form.get("password") or "")
+        if u:
             session.permanent = True
-            session["user"] = user
-            return redirect(nxt)
+            session["user"] = u.get("user", user)
+            session["role"] = u.get("role", "user")
+            session["must_change"] = bool(u.get("must_change"))
+            return redirect("/settings?pw=1" if session["must_change"] else nxt)
         return _login_page("Incorrect username or password.", nxt), 401
 
     @app.get("/logout")
     def logout():
         session.clear()
         return redirect("/login")
+
+    # ------------------------------------------------------------------ account / users
+    def _account_cards():
+        """Change-password card (any user) + user-management card (admin only)."""
+        auth_on = config.auth_enabled()
+        pw_card = ""
+        if auth_on:
+            must = bool(session.get("must_change"))
+            banner = ("<div class='alert warn'>🔒 <div><b>Set a new password to continue.</b> You're using a "
+                      "temporary password.</div></div>" if must else "")
+            pw_card = f"""<section class="card pad" id=account>
+ <h3 class=t>Your password</h3>{banner}
+ <div class=kv2><span class=muted>Signed in as</span> <b>{esc(session.get('user',''))}</b>
+  <span class="tag {'ok' if session.get('role')=='admin' else 'warn'}">{esc(session.get('role','user'))}</span></div>
+ <label class=flbl>Current password<input class=field id=cur type=password autocomplete=current-password></label>
+ <label class=flbl>New password<input class=field id=np type=password autocomplete=new-password></label>
+ <label class=flbl>Confirm new password<input class=field id=np2 type=password autocomplete=new-password></label>
+ <div class=row style="margin-top:14px"><button class=btn id=pwsave type=button>Update password</button></div>
+ <div class=msg id=pwmsg></div>
+</section>"""
+        um_card = ""
+        if auth_on and is_admin():
+            rows = "".join(
+                f"<tr><td><b>{esc(u['user'])}</b>{' <span class=muted>(you)</span>' if u['user']==session.get('user') else ''}</td>"
+                f"<td><span class='tag {'ok' if u.get('role')=='admin' else 'warn'}'>{esc(u.get('role','user'))}</span></td>"
+                f"<td>{'⚠ temp password' if u.get('must_change') else '✓'}</td>"
+                f"<td style='text-align:right'>" +
+                (f"<button class='btn danger sm' data-deluser='{esc(u['user'])}'>Remove</button>"
+                 if u['user'] != session.get('user') else "") +
+                "</td></tr>"
+                for u in config.users())
+            um_card = f"""<section class="card pad">
+ <h3 class=t>Users <span class=sub>admin only</span></h3>
+ <div class=nwrap><table class=etable><thead><tr><th>Username</th><th>Role</th><th>Status</th><th></th></tr></thead>
+  <tbody id=utbody>{rows}</tbody></table></div>
+ <h4 style="margin:16px 0 4px;font-size:14px">Add a user</h4>
+ <div class=grid3>
+  <label class=flbl>Username<input class=field id=nu autocomplete=off></label>
+  <label class=flbl>Password<input class=field id=nup type=password autocomplete=new-password></label>
+  <label class=flbl>Role<select class=field id=nur><option value=user>user — run scans &amp; reports</option>
+   <option value=admin>admin — full access, manage users</option></select></label>
+ </div>
+ <div class=row style="margin-top:8px"><button class=btn id=adduser type=button>Create user</button></div>
+ <p class=muted style="font-size:12.5px;margin-top:6px">New users get a one-time password and must set their own on first login.</p>
+ <div class=msg id=umsg></div>
+</section>"""
+        return pw_card, um_card
+
+    ACCOUNT_CSS = """<style>
+.kv2{display:flex;align-items:center;gap:8px;margin-bottom:12px;font-size:14px}
+.flbl{display:block;font-weight:600;font-size:13px;color:var(--ink2);margin-top:12px}
+.flbl .field{margin-top:5px}
+.grid3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px}
+@media(max-width:720px){.grid3{grid-template-columns:1fr}}
+.btn.sm{padding:5px 10px;font-size:12.5px}
+select.field{width:100%;padding:10px 12px;border-radius:10px;border:1px solid var(--line);background:var(--surface);color:var(--ink);font:inherit}
+</style>"""
+
+    ACCOUNT_JS = """
+function pm(el,t,ok){el.textContent=t;el.style.color=ok?'var(--ok-ink)':'var(--crit-ink)'}
+const _pwsave=document.getElementById('pwsave');
+if(_pwsave)_pwsave.onclick=async()=>{const m=document.getElementById('pwmsg');
+ const cur=document.getElementById('cur').value,np=document.getElementById('np').value,np2=document.getElementById('np2').value;
+ if(np.length<6){pm(m,'New password must be at least 6 characters.',false);return}
+ if(np!==np2){pm(m,'New passwords do not match.',false);return}
+ pm(m,'Working…',true);
+ const r=await fetch('/api/password',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':CSRF},
+  body:JSON.stringify({current:cur,password:np,confirm:np2})});
+ const j=await r.json().catch(()=>({error:'HTTP '+r.status}));
+ pm(m,j.message||j.error||'',r.ok); if(r.ok)setTimeout(()=>location.href='/scan',800)};
+const _adduser=document.getElementById('adduser');
+if(_adduser)_adduser.onclick=async()=>{const m=document.getElementById('umsg');
+ const u=document.getElementById('nu').value.trim(),p=document.getElementById('nup').value,role=document.getElementById('nur').value;
+ if(!u){pm(m,'Enter a username.',false);return} if(p.length<6){pm(m,'Password must be at least 6 characters.',false);return}
+ pm(m,'Working…',true);
+ const r=await fetch('/api/users',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':CSRF},
+  body:JSON.stringify({username:u,password:p,role:role})});
+ const j=await r.json().catch(()=>({error:'HTTP '+r.status})); pm(m,j.message||j.error||'',r.ok);
+ if(r.ok)setTimeout(()=>location.reload(),700)};
+document.addEventListener('click',async e=>{const b=e.target.closest('[data-deluser]');if(!b)return;
+ if(!confirm('Remove user '+b.dataset.deluser+'?'))return;
+ const r=await fetch('/api/users/delete',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':CSRF},
+  body:JSON.stringify({username:b.dataset.deluser})});
+ if(r.ok)location.reload();else{const j=await r.json().catch(()=>({}));alert(j.error||'Could not remove user.')}});
+"""
 
     # ------------------------------------------------------------------ settings
     @app.get("/settings")
@@ -658,22 +774,27 @@ resume('nuclei',(id)=>{cur=id;stop.style.display=''});
             f"<li>{('<span class=\"tag ok\">✓</span>' if path else '<span class=\"tag warn\">—</span>')} "
             f"<b>{esc(name)}</b> <span style='color:var(--muted)'>{esc(path or 'not installed')}</span></li>"
             for name, path in ((n, tools.get(n)) for n in scanner.ENGINES))
-        body = f"""{EXTRA_CSS}
-<div class=cols>
-<section class="card pad">
- <h3 class=t>NVD API key</h3>{env_note}
- <dl class=kv><dt>Status</dt><dd>{'<span class="tag ok">✓ Active</span>' if key else '<span class="tag warn">Not set (slow mode)</span>'}</dd>
- <dt>Current key</dt><dd><code>{esc(config.mask(key)) or '-'}</code></dd>
- <dt>Source</dt><dd>{esc(src_text)}</dd>
- <dt>Saved in</dt><dd><code>{esc(str(config.config_path()))}</code> (owner-only)</dd>
- <dt>Speed</dt><dd>{'about 50 NVD requests / 30 s' if key else '5 NVD requests / 30 s'}</dd></dl>
+        pw_card, um_card = _account_cards()
+        admin = is_admin()
+        # Only admins can edit the global NVD key; users see it read-only.
+        key_edit = (f"""
  <label for=k style="font-weight:600;font-size:14px">Add or replace the key</label>
  <input class=field id=k type=password autocomplete=off placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" style="margin:6px 0 10px">
  <label class=opt style="margin-top:0"><input type=checkbox id=show> Show key</label>
  <div class=row style="margin-top:14px"><button class=btn id=save type=button>Test and save</button>
   <button class="btn ghost" id=test type=button>Test current key</button>
   <button class="btn danger" id=del type=button {'disabled' if source != 'saved' else ''}>Remove saved key</button></div>
- <div class=msg id=msg></div>
+ <div class=msg id=msg></div>""" if admin else
+                    "<p class=muted style='font-size:13px;color:var(--muted)'>Only an admin can change the NVD API key.</p>")
+        body = f"""{ACCOUNT_CSS}{EXTRA_CSS}
+<div class=cols>
+<section class="card pad">
+ <h3 class=t>NVD API key</h3>{env_note if admin else ''}
+ <dl class=kv><dt>Status</dt><dd>{'<span class="tag ok">✓ Active</span>' if key else '<span class="tag warn">Not set (slow mode)</span>'}</dd>
+ <dt>Current key</dt><dd><code>{esc(config.mask(key)) or '-'}</code></dd>
+ <dt>Source</dt><dd>{esc(src_text)}</dd>
+ <dt>Saved in</dt><dd><code>{esc(str(config.config_path()))}</code> (owner-only)</dd>
+ <dt>Speed</dt><dd>{'about 50 NVD requests / 30 s' if key else '5 NVD requests / 30 s'}</dd></dl>{key_edit}
 </section>
 <aside class="card pad"><h3 class=t>Getting a key</h3>
  <ol class=steps><li>Open <a href="https://nvd.nist.gov/developers/request-an-api-key" target=_blank rel=noopener>nvd.nist.gov/developers/request-an-api-key</a>.</li>
@@ -683,20 +804,25 @@ resume('nuclei',(id)=>{cur=id;stop.style.display=''});
  <h3 class=t style="margin-top:18px">Scanners detected</h3><ul class=jobs style="gap:6px">{installed}</ul>
  <p style="color:var(--muted);font-size:12.5px;margin-top:8px">Install more with
  <code>sudo apt install nmap rustscan masscan naabu nuclei</code> (names vary by distro).</p>
-</aside></div>"""
+</aside></div>
+{pw_card}
+{um_card}"""
         script = token_js() + """
 const k=document.getElementById('k'),msg=document.getElementById('msg');
-document.getElementById('show').onchange=e=>{k.type=e.target.checked?'text':'password'};
-async function call(url,data){msg.textContent='Working…';
- const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':CSRF},body:JSON.stringify(data||{})});
- const j=await r.json().catch(()=>({error:'HTTP '+r.status}));msg.textContent=j.message||j.error||'';
- if(r.ok&&j.reload)setTimeout(()=>location.reload(),900)}
-document.getElementById('save').onclick=()=>call('/api/key',{key:k.value.trim()});
-document.getElementById('test').onclick=()=>call('/api/key/test',{});
-document.getElementById('del').onclick=()=>{if(confirm('Remove the saved NVD API key?'))call('/api/key/delete',{})};
-"""
-        return page("Settings", body, nav_active="settings", subtitle="NVD API key and installed scanners.",
-                    script=script)
+if(k){
+ document.getElementById('show').onchange=e=>{k.type=e.target.checked?'text':'password'};
+ async function call(url,data){msg.textContent='Working…';
+  const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':CSRF},body:JSON.stringify(data||{})});
+  const j=await r.json().catch(()=>({error:'HTTP '+r.status}));msg.textContent=j.message||j.error||'';
+  if(r.ok&&j.reload)setTimeout(()=>location.reload(),900)}
+ document.getElementById('save').onclick=()=>call('/api/key',{key:k.value.trim()});
+ document.getElementById('test').onclick=()=>call('/api/key/test',{});
+ document.getElementById('del').onclick=()=>{if(confirm('Remove the saved NVD API key?'))call('/api/key/delete',{})};
+}
+if(location.search.indexOf('pw=1')>=0){const a=document.getElementById('account');if(a)a.scrollIntoView();}
+""" + ACCOUNT_JS
+        return page("Settings", body, nav_active="settings",
+                    subtitle="Your account, users, and the NVD API key.", script=script)
 
     # ------------------------------------------------------------------ key API
     def describe_ping(code):
@@ -709,6 +835,7 @@ document.getElementById('del').onclick=()=>{if(confirm('Remove the saved NVD API
     @app.post("/api/key")
     def save_key():
         check_csrf()
+        require_admin()
         key = ((request.get_json(silent=True) or {}).get("key") or "").strip()
         if not config.valid_key_format(key):
             return jsonify(error="That does not look like an NVD API key (expected 8-4-4-4-12 letters and digits)."), 400
@@ -726,6 +853,7 @@ document.getElementById('del').onclick=()=>{if(confirm('Remove the saved NVD API
     @app.post("/api/key/test")
     def test_key():
         check_csrf()
+        require_admin()
         if not nvd.api_key:
             return jsonify(error="No key is active. Paste one and press Test and save."), 400
         try:
@@ -737,12 +865,71 @@ document.getElementById('del').onclick=()=>{if(confirm('Remove the saved NVD API
     @app.post("/api/key/delete")
     def delete_key():
         check_csrf()
+        require_admin()
         config.remove_key()
         key, source = config.resolve_key()
         nvd.set_api_key(key)
         nvd.key_source = source
         extra = " The NVD_API_KEY environment variable is still active." if source == "environment" else ""
         return jsonify(message="Saved key removed." + extra, reload=True)
+
+    # ------------------------------------------------------------------ account API
+    @app.post("/api/password")
+    def change_password():
+        check_csrf()
+        if not config.auth_enabled() or not session.get("user"):
+            return jsonify(error="Not signed in."), 401
+        d = request.get_json(silent=True) or {}
+        current = d.get("current") or ""
+        new = d.get("password") or ""
+        confirm = d.get("confirm") or ""
+        me = session["user"]
+        if not config.verify_user(me, current):
+            return jsonify(error="Current password is incorrect."), 400
+        if len(new) < 6:
+            return jsonify(error="New password must be at least 6 characters."), 400
+        if new != confirm:
+            return jsonify(error="New passwords do not match."), 400
+        if new == current:
+            return jsonify(error="New password must be different from the current one."), 400
+        config.set_password(me, new, must_change=False)
+        session["must_change"] = False
+        return jsonify(message="✓ Password updated.", reload=True)
+
+    @app.post("/api/users")
+    def create_user():
+        check_csrf()
+        require_admin()
+        d = request.get_json(silent=True) or {}
+        username = (d.get("username") or "").strip()
+        password = d.get("password") or ""
+        role = d.get("role") if d.get("role") in config.ROLES else "user"
+        if not re.fullmatch(r"[A-Za-z0-9._-]{2,32}", username):
+            return jsonify(error="Username must be 2-32 chars (letters, digits, . _ -)."), 400
+        if len(password) < 6:
+            return jsonify(error="Password must be at least 6 characters."), 400
+        existed = config.get_user(username) is not None
+        # New users get a temporary password and must set their own on first login.
+        config.add_user(username, password, role=role, must_change=True)
+        verb = "updated" if existed else "created"
+        return jsonify(message=f"✓ User '{username}' {verb} as {role}. They set their own password on first login.",
+                       reload=True)
+
+    @app.post("/api/users/delete")
+    def remove_user():
+        check_csrf()
+        require_admin()
+        d = request.get_json(silent=True) or {}
+        username = (d.get("username") or "").strip()
+        if username == session.get("user"):
+            return jsonify(error="You cannot delete the account you are signed in with."), 400
+        admins = [u for u in config.users() if u.get("role") == "admin"]
+        target = config.get_user(username)
+        if target and target.get("role") == "admin" and len(admins) <= 1:
+            return jsonify(error="Cannot remove the last admin."), 400
+        if not config.delete_user(username):
+            return jsonify(error="No such user."), 404
+        return jsonify(message=f"User '{username}' removed.", reload=True)
 
     # ------------------------------------------------------------------ job helpers
     def new_job(kind, name, total=0, message=""):

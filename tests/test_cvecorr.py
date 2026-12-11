@@ -909,6 +909,90 @@ class WebAuth(unittest.TestCase):
                                    "next": "//evil.com/x"})
         self.assertEqual(r.headers.get("Location"), "/scan")                   # open-redirect blocked
 
+    def _tok(self, c):
+        return c.get("/login").get_data(as_text=True).split('name=csrf value="')[1].split('"')[0]
+
+    def _csrf(self, c):
+        return c.get("/settings").get_data(as_text=True).split("const CSRF='")[1].split("'")[0]
+
+    def test_default_admin_seed_and_must_change(self):
+        from cvecorr import config
+        self.assertEqual(config.ensure_default_user(), "redadmin")
+        self.assertTrue(config.auth_enabled())
+        u = config.get_user("redadmin")
+        self.assertEqual(u["role"], "admin")
+        self.assertTrue(u["must_change"])
+        c = self._app().test_client()
+        r = c.post("/login", data={"csrf": self._tok(c), "username": "redadmin",
+                                   "password": "redadmin", "next": "/scan"})
+        self.assertEqual(r.headers.get("Location"), "/settings?pw=1")          # forced to change
+        self.assertEqual(c.get("/scan").headers.get("Location"), "/settings?pw=1")
+        # change the password -> free to use the tool
+        r = c.post("/api/password", json={"current": "redadmin", "password": "NewPass123",
+                                          "confirm": "NewPass123"}, headers={"X-CSRF-Token": self._csrf(c)})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(c.get("/scan").status_code, 200)
+        self.assertFalse(config.get_user("redadmin")["must_change"])
+
+    def test_password_change_validation(self):
+        from cvecorr import config
+        config.set_auth("d", "secret1")                                        # admin, no must_change
+        c = self._app().test_client()
+        c.post("/login", data={"csrf": self._tok(c), "username": "d", "password": "secret1", "next": "/scan"})
+        tok = self._csrf(c)
+        self.assertEqual(c.post("/api/password", json={"current": "wrong", "password": "abcdef1",
+                         "confirm": "abcdef1"}, headers={"X-CSRF-Token": tok}).status_code, 400)
+        self.assertEqual(c.post("/api/password", json={"current": "secret1", "password": "a",
+                         "confirm": "a"}, headers={"X-CSRF-Token": tok}).status_code, 400)
+        self.assertEqual(c.post("/api/password", json={"current": "secret1", "password": "abcdef1",
+                         "confirm": "zzzzzz1"}, headers={"X-CSRF-Token": tok}).status_code, 400)
+
+    def test_admin_manages_users_and_role_gate(self):
+        from cvecorr import config
+        config.add_user("boss", "bosspass", role="admin")
+        c = self._app().test_client()
+        c.post("/login", data={"csrf": self._tok(c), "username": "boss", "password": "bosspass", "next": "/scan"})
+        tok = self._csrf(c)
+        # admin creates a 'user' role account (seeded with temp password -> must change)
+        r = c.post("/api/users", json={"username": "analyst", "password": "temp123", "role": "user"},
+                   headers={"X-CSRF-Token": tok})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(config.user_role("analyst"), "user")
+        self.assertTrue(config.get_user("analyst")["must_change"])
+        # switch to the analyst: a 'user' can run scans but not manage users or the key
+        c.get("/logout")
+        c.post("/login", data={"csrf": self._tok(c), "username": "analyst", "password": "temp123", "next": "/scan"})
+        c.post("/api/password", json={"current": "temp123", "password": "analyst99", "confirm": "analyst99"},
+               headers={"X-CSRF-Token": self._csrf(c)})
+        utok = self._csrf(c)
+        self.assertEqual(c.get("/scan").status_code, 200)                      # user may scan
+        self.assertEqual(c.post("/api/users", json={"username": "x", "password": "temp123", "role": "user"},
+                                headers={"X-CSRF-Token": utok}).status_code, 403)
+        self.assertEqual(c.post("/api/key", json={"key": "12345678-1234-1234-1234-123456789abc"},
+                                headers={"X-CSRF-Token": utok}).status_code, 403)
+
+    def test_cannot_delete_self_or_last_admin(self):
+        from cvecorr import config
+        config.add_user("solo", "solopass", role="admin")
+        c = self._app().test_client()
+        c.post("/login", data={"csrf": self._tok(c), "username": "solo", "password": "solopass", "next": "/scan"})
+        tok = self._csrf(c)
+        self.assertEqual(c.post("/api/users/delete", json={"username": "solo"},
+                                headers={"X-CSRF-Token": tok}).status_code, 400)   # self / last admin
+
+    def test_disable_persists(self):
+        from cvecorr import config
+        config.add_user("x", "xpass", role="admin")
+        self.assertTrue(config.auth_enabled())
+        config.disable_auth()
+        self.assertFalse(config.auth_enabled())
+        self.assertIsNone(config.ensure_default_user())                         # stays off, no re-seed
+        self.assertFalse(config.auth_enabled())
+        self.assertEqual(self._app().test_client().get("/scan").status_code, 200)
+        config.enable_auth()                                                    # back on, seeds default
+        self.assertTrue(config.auth_enabled())
+        self.assertIsNotNone(config.get_user("redadmin"))
+
 
 class NaabuEngine(unittest.TestCase):
     def test_build_cmd(self):
