@@ -20,7 +20,7 @@ git clone https://github.com/sallubhainfotech/red-dragon.git
 cd red-dragon
 
 # 2. install Python dependencies
-python3 -m pip install -r requirements.txt
+python3 -m pip install --break-system-packages -r requirements.txt
 #    (on Kali you can instead run: bash setup.sh  — it also installs nmap, metasploit & exploitdb)
 
 # 3. (recommended) add a free NVD API key — speeds up lookups ~10x
