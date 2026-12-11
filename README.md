@@ -1,0 +1,191 @@
+# Red Dragon — CVE Correlation Scanner
+
+*(package name: cvecorr)*
+
+> ⚠️ **Authorised use only.** Red Dragon runs active scans and, optionally, Metasploit modules. Use it only against
+> systems you own or have explicit written permission to test. Unauthorised scanning or exploitation is illegal in
+> most jurisdictions. You are responsible for how you use this tool.
+
+Run a scan (or upload a scanner XML file from Nmap, Nessus or another scanner). For every open service, cvecorr:
+
+1. reads **target, port, product and version** from the XML
+2. turns it into the NVD CPE name (e.g. `vsftpd 2.3.4` → `vsftpd_project:vsftpd`)
+3. pulls that product's CVEs from **NVD API 2.0** and keeps only the CVEs whose affected-version data covers **your exact version**
+4. flags **`msf_exploitable` true/false** from the local Metasploit module database, links each module to its **Rapid7 page** (how the module works, options, targets), and lists Exploit-DB IDs and CISA KEV status
+5. explains every issue in **plain English**: a simple title ("vsftpd 2.3.4: Hidden backdoor"), what it means, who can attack, and how to fix
+6. gives every item a **risk rating**: Critical, High, Medium, Low or Informational, shown on a colourful dashboard
+7. writes a console summary plus the HTML dashboard, JSON and CSV
+
+## Why the matching is exact, not name-only
+
+NVD describes affected software in two ways, and cvecorr checks both against your version:
+
+| NVD says | Example | Your version | Result |
+|---|---|---|---|
+| a single version | `vsftpd:2.3.4` | 2.3.4 | ✅ **exact** |
+| | | 3.0.5 | ❌ not reported |
+| a version range | `openssh` ≥ 8.5, < 9.8 | 9.6p1 | ✅ **range** |
+| | | 9.8p1 | ❌ not reported |
+| "all versions" (`*`, no bounds) | — | any | ❌ dropped by default (that would be a name-only match). `--include-wildcard` turns it on. |
+
+Version comparison handles `7.2p2`, `1.0.1f`, `2.0rc1 < 2.0`, `5.0.51a-3ubuntu5` (→ `5.0.51a`), and Debian epochs.
+Fuzzy Nmap guesses like `Samba 3.X - 4.X`, and services with no version, are **skipped** and listed as such, never guessed.
+
+**Distro builds:** when a banner says Ubuntu, Debian, RHEL and so on, the finding is marked *distro build*. Distributions backport security fixes without changing the upstream version (OpenSSH 9.6p1 Ubuntu 3ubuntu13.5 is already patched for CVE-2024-6387, for example), so check the package changelog before you report it.
+
+**Exploitable flag:** `TRUE` means a Metasploit **exploit** module references the CVE. Auxiliary/scanner modules are listed but do not set the flag. If the Metasploit DB is not found, the flag is `unknown`, never `false`.
+
+## Setup (Kali)
+
+```bash
+unzip cvecorr.zip && cd cvecorr
+bash setup.sh                     # apt installs python3-requests, python3-flask, exploitdb, metasploit-framework
+python3 run.py key --set YOUR-KEY # free key: https://nvd.nist.gov/developers/request-an-api-key
+                                  # (or save it in the web UI: Settings)
+python3 run.py check              # shows API key, NVD reachability, MSF + Exploit-DB paths
+```
+
+The API key is optional, but without it NVD allows only 5 requests per 30 seconds, so each new product takes about 6 seconds. With a key it is about 10× faster. Results are cached for 24 hours in `~/.cache/cvecorr`, so re-runs are instant.
+
+## Use
+
+```bash
+# 1. scan (version detection is required: -sV)
+nmap -sV -oX target.xml 192.168.56.101
+
+# 2a. command line
+python3 run.py scan target.xml                        # console + target_cve_report.html
+python3 run.py scan target.xml --json out.json --csv out.csv
+python3 run.py scan target.xml --min-cvss 7 --only-exploitable
+
+# 2b. browser UI (Scan page runs the scanner; Upload page takes an existing file)
+python3 run.py web                                    # open http://127.0.0.1:5000
+```
+
+On a VPS, reach the web UI through an SSH tunnel (`ssh -L 5000:127.0.0.1:5000 root@VPS`) rather than
+`--host 0.0.0.0`: the page has no login.
+
+## NVD API key
+
+* **Web UI:** Settings → paste the key → **Test and save**. The key is checked against NVD before it is saved,
+  and used immediately. **Test current key** and **Remove saved key** are on the same page.
+* **CLI:** `python3 run.py key --set KEY`, `python3 run.py key --remove`, `python3 run.py key` (shows the masked key).
+* Stored in `~/.config/cvecorr/config.json` with permissions 600. Priority: `--api-key` flag, then the
+  `NVD_API_KEY` environment variable, then the saved key.
+
+## SSL/TLS scanner
+
+The **SSL/TLS** page (and `tlsscan` on the CLI) checks endpoints for weak protocols, weak ciphers, known TLS
+vulnerabilities and certificate problems, each with an impact and a fix. It wraps two reliable Kali tools:
+
+| Engine | Needs | Notes |
+|---|---|---|
+| **sslscan** | sslscan | Fast; the default. Best for a list of hosts. |
+| **testssl.sh** | testssl.sh | Thorough; named vulnerabilities with CVEs. Slower per host. |
+
+Input is a list of `host`, `host:port`, `ip:port` or CIDR ranges — typed in, or uploaded as a file. Checks include
+SSLv2/SSLv3 and deprecated TLS 1.0/1.1, RC4/3DES/export/NULL/anonymous ciphers and weak Diffie-Hellman, Heartbleed,
+POODLE, ROBOT, SWEET32, CRIME, insecure renegotiation, and certificate expiry/self-signed/weak-key/weak-signature.
+
+```bash
+python3 run.py tlsscan 10.0.0.5 host.example:8443 192.168.1.0/24 --engine sslscan --yes-i-am-authorized
+python3 run.py tlsscan --infile endpoints.txt --engine testssl --yes-i-am-authorized --json tls.json
+```
+
+Install the scanners on Kali: `sudo apt install sslscan` and/or `testssl.sh`.
+
+## Risk ratings and plain English
+
+| Rating | When | Meaning |
+|---|---|---|
+| Critical | CVSS 9.0+ | Fix immediately |
+| High | CVSS 7.0–8.9 | Fix this week |
+| Medium | CVSS 4.0–6.9 (and CVEs NVD has not scored yet, marked "not yet scored") | Plan a fix |
+| Low | CVSS below 4.0 | Fix when convenient |
+| Informational | open services with no matching CVE, or no exact version to check | For awareness |
+
+The plain-English text is rule-based and offline (`cvecorr/explain.py`): the NVD description and CWE weakness
+pick the category (backdoor, remote code execution, path traversal, login bypass, data leak, crash…), the CVSS
+vector gives "who can attack" (network or local, login needed or not, user interaction), and the NVD version range
+gives "how to fix" (e.g. "Upgrade OpenSSH to version 9.8 or later"). Where available, the official name from CISA
+KEV or the Metasploit module is shown as "also known as". The original NVD text is always under *Technical details*.
+
+Try it straight away with the bundled sample: `python3 run.py scan samples/sample_nmap.xml`
+
+Other commands:
+
+* `python3 run.py scanrun <targets> --engine nmap --yes-i-am-authorized` runs a scan and reports in one step (see above).
+* `python3 run.py update-db` downloads the latest Metasploit metadata and Exploit-DB CSV into the cache. Use it on machines without those packages; on Kali, apt keeps them updated.
+* `--offline` uses cached NVD data only.
+
+## Scan from the tool
+
+cvecorr can drive a scanner for you and feed the result straight into the report. It wraps tools you already have:
+
+| Engine | Needs | What it does |
+|---|---|---|
+| **nmap** | nmap | Service/version scan (`-sV`) → Nmap XML. The baseline. |
+| **rustscan** | rustscan + nmap | Very fast port sweep, hands the open ports to nmap for versions. |
+| **masscan** | masscan + nmap | Fastest port discovery, then nmap `-sV` on just the ports found. |
+| **amass** | amass + nmap | Passive subdomain enumeration of a domain, then nmap on the hosts. |
+
+Install what you want (Kali: `sudo apt install nmap rustscan masscan amass`; names vary by distro). The **Scan** page and
+the **Settings** page both show which engines are detected.
+
+**In the browser:** open the **Scan** page, enter targets (IPs, CIDR ranges or hostnames), pick the engine and depth,
+tick *I am authorised to scan these targets*, and press **Start scan**. You can download the raw scan XML from the report.
+
+**On the command line:**
+
+```bash
+python3 run.py scanrun 192.168.56.0/24 --engine nmap --profile standard --yes-i-am-authorized
+python3 run.py scanrun 10.0.0.5 --engine rustscan --save-xml scan.xml --yes-i-am-authorized
+python3 run.py scanrun example.com --engine amass --yes-i-am-authorized      # subdomains, then nmap
+```
+
+`--yes-i-am-authorized` is required: cvecorr will not scan without it. Targets are validated (IP/CIDR/hostname only)
+and every tool is run with an argument list, never a shell, so target text cannot inject a command.
+
+> **Only scan systems you own or have written permission to test.** Port scanning without authorisation is illegal
+> in many places. On a shared VPS, reach the web UI through an SSH tunnel rather than exposing it.
+
+## Supported input
+
+| Format | What is read |
+|---|---|
+| Nmap `-oX` | open ports, `product`, `version`, `<cpe>`; NSE banners (e.g. `http-server-header`) when the version is missing |
+| Nessus `.nessus` | SSH, HTTP and FTP banners in plugin output, plus versioned CPEs from plugin 45590 |
+| Advanced Port Scanner | its `<Advanced_Port_scanner>` export; splits the combined product+version field (e.g. `Microsoft IIS httpd 10.0`, `Samba smbd 4.6.2`) and fills service names from well-known ports |
+| Any other XML | heuristics: elements with a port plus product/version attributes or child tags, the IP from the nearest parent, and banner text like `Server: Apache/2.4.49` |
+
+## Output columns
+
+`host, port, product, version, nvd_cpe, cve, cvss, severity, match_type (exact/range), match_detail (e.g. ">= 2.4.0, < 2.4.28"), conditional (NVD AND-config, only on a given platform), cisa_kev, msf_exploitable, msf_modules, exploitdb_ids, backport_warning`
+
+## Project layout
+
+```
+run.py                 CLI: scan | web | update-db | check
+cvecorr/parsers.py     Nmap / Nessus / generic XML -> services
+cvecorr/cpe.py         CPE parsing, scanner product -> NVD vendor:product (ALIASES table)
+cvecorr/versions.py    version cleaning + comparison
+cvecorr/nvd.py         NVD API 2.0 client (rate limit, retries, cache)
+cvecorr/matcher.py     exact/range matching against NVD configurations
+cvecorr/exploits.py    Metasploit + Exploit-DB lookups
+cvecorr/explain.py     plain-English title, summary, who can attack, how to fix
+cvecorr/report.py      console / HTML dashboard / JSON / CSV
+cvecorr/ui.py          shared styles for the dashboard and web pages
+cvecorr/config.py      saved NVD API key
+cvecorr/scanner.py     run nmap/rustscan/masscan/amass -> Nmap XML (safe arg lists)
+cvecorr/tlsscan.py     run sslscan/testssl.sh -> SSL/TLS findings (impact + fix)
+cvecorr/tlsreport.py   SSL/TLS dashboard / JSON / CSV
+cvecorr/ui.py          shared styles, branding and navigation
+cvecorr/web.py         Flask UI: Scan, Upload, SSL/TLS, About, Settings
+tests/                 offline tests: python3 -m unittest discover -s tests -v
+```
+
+**Adding products:** if a service shows "product not found in NVD", add the scanner's product name to `ALIASES` in `cvecorr/cpe.py` with NVD's vendor and product. You can find those on nvd.nist.gov under Products → CPE Search.
+
+## Cross-platform
+
+The code is plain Python 3.8+ with no Linux-only calls. On Windows or macOS, run `pip install -r requirements.txt` and then `python run.py update-db` to fetch the exploit databases, because the Kali paths will not exist there.

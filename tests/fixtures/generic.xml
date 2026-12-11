@@ -1,0 +1,14 @@
+<?xml version="1.0"?>
+<scan tool="SomeScanner">
+  <target>
+    <ip>172.16.0.9</ip>
+    <services>
+      <service port="21" protocol="tcp" name="ftp" product="vsftpd" version="2.3.4"/>
+      <service>
+        <port>443</port>
+        <name>https</name>
+        <banner>HTTP/1.1 200 OK Server: Apache/2.4.49 (Unix)</banner>
+      </service>
+    </services>
+  </target>
+</scan>

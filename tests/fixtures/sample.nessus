@@ -1,0 +1,29 @@
+<?xml version="1.0" ?>
+<NessusClientData_v2><Report name="test">
+<ReportHost name="10.1.1.10"><HostProperties><tag name="host-ip">10.1.1.10</tag><tag name="host-fqdn">web01.lab</tag></HostProperties>
+<ReportItem port="22" svc_name="ssh" protocol="tcp" severity="0" pluginID="10267" pluginName="SSH Server Type and Version Information">
+<plugin_output>SSH version : SSH-2.0-OpenSSH_7.2p2 Ubuntu-4ubuntu2.10
+SSH supported authentication : publickey,password</plugin_output></ReportItem>
+<ReportItem port="80" svc_name="www" protocol="tcp" severity="0" pluginID="10107" pluginName="HTTP Server Type and Version">
+<plugin_output>The remote web server type is :
+
+Apache/2.4.49 (Unix)</plugin_output></ReportItem>
+<ReportItem port="80" svc_name="www" protocol="tcp" severity="0" pluginID="24260" pluginName="HyperText Transfer Protocol (HTTP) Information">
+<plugin_output>Headers :
+  Server: Apache/2.4.49 (Unix)
+  Content-Type: text/html</plugin_output></ReportItem>
+<ReportItem port="21" svc_name="ftp" protocol="tcp" severity="0" pluginID="10092" pluginName="FTP Server Detection">
+<plugin_output>The remote FTP banner is :
+
+220 (vsFTPd 2.3.4)</plugin_output></ReportItem>
+<ReportItem port="0" svc_name="general" protocol="tcp" severity="0" pluginID="45590" pluginName="Common Platform Enumeration (CPE)">
+<plugin_output>The remote operating system matched the following CPE :
+
+  cpe:/o:canonical:ubuntu_linux:16.04
+
+Following application CPE's matched on the remote system :
+
+  cpe:/a:openbsd:openssh:7.2p2 -> OpenBSD OpenSSH 7.2p2
+  cpe:/a:apache:http_server:2.4.49 -> Apache Software Foundation Apache HTTP Server 2.4.49
+  cpe:/a:php:php:7.0.33 -> PHP 7.0.33</plugin_output></ReportItem>
+</ReportHost></Report></NessusClientData_v2>

@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+env/
+
+# Red Dragon runtime output / cache
+*_cve_report.html
+tls_report.html
+*.part
+.cache/
+cfg.json
+config.json
+
+# NVD / exploit DB caches (downloaded at runtime)
+modules_metadata_base.json
+files_exploits.csv
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
