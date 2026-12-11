@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/banner.png" alt="Red Dragon — CVE Correlation Scanner" width="100%">
+</p>
+
 # Red Dragon — CVE Correlation Scanner
 
 *(package name: cvecorr)*
@@ -259,3 +263,17 @@ tests/                 offline tests: python3 -m unittest discover -s tests -v
 ## Cross-platform
 
 The code is plain Python 3.8+ with no Linux-only calls. On Windows or macOS, run `pip install -r requirements.txt` and then `python run.py update-db` to fetch the exploit databases, because the Kali paths will not exist there.
+
+## About me
+
+Built and maintained by **CyberDexter** — a penetration tester focused on offensive security, now expanding into
+cloud and AI/LLM security. Red Dragon started as a personal upskilling project to make vulnerability triage faster
+during engagements: turn a raw scan into a prioritised, plain-English, client-ready picture in minutes.
+
+- **GitHub:** [@sallubhainfotech](https://github.com/sallubhainfotech)
+- **Blog:** _add your Medium link_
+- **Website:** _add your site_
+
+Feedback, issues and pull requests are welcome. If Red Dragon is useful to you, a ⭐ on the repo is appreciated.
+
+> Red Dragon is for **authorised security testing only**. See the notice at the top of this README.
