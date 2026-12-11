@@ -353,8 +353,8 @@ cloud and AI/LLM security. Red Dragon started as a personal upskilling project t
 during engagements: turn a raw scan into a prioritised, plain-English, client-ready picture in minutes.
 
 - **GitHub:** [@sallubhainfotech](https://github.com/sallubhainfotech)
-- **Blog:** _add your Medium link_
-- **Website:** _add your site_
+- **Blog:** https://medium.com/@sulmanfarooq531
+- **Website:** https://cyberdexter.io
 
 Feedback, issues and pull requests are welcome. If Red Dragon is useful to you, a ⭐ on the repo is appreciated.
 
