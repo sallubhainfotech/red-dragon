@@ -6,6 +6,55 @@
 > systems you own or have explicit written permission to test. Unauthorised scanning or exploitation is illegal in
 > most jurisdictions. You are responsible for how you use this tool.
 
+## Quick start (clone & run)
+
+Python 3.8+ required. Works on Kali/Linux, macOS and Windows.
+
+```bash
+# 1. clone
+git clone https://github.com/sallubhainfotech/red-dragon.git
+cd red-dragon
+
+# 2. install Python dependencies
+python3 -m pip install -r requirements.txt
+#    (on Kali you can instead run: bash setup.sh  — it also installs nmap, metasploit & exploitdb)
+
+# 3. (recommended) add a free NVD API key — speeds up lookups ~10x
+python3 run.py key --set YOUR-NVD-API-KEY      # get one at https://nvd.nist.gov/developers/request-an-api-key
+
+# 4. launch the web UI  ← the main way to use Red Dragon
+python3 run.py web                 # then open http://127.0.0.1:5000
+```
+
+Open **http://127.0.0.1:5000** and you get the full workbench: **Scan**, **Upload**, **SSL/TLS**, **Exploit**,
+**About** and **Settings**. `run.py web` is the primary interface — start here.
+
+### Command line (scriptable / headless)
+
+Everything the UI does is also available from the CLI (same `run.py` entry point) for automation and CI:
+
+```bash
+python3 run.py check                           # verify API key, NVD, and which scanners/DBs are installed
+python3 run.py scan samples/sample_nmap.xml    # correlate an existing Nmap/Nessus/Advanced-Port-Scanner XML
+python3 run.py scanrun 10.0.0.0/24 --engine nmap --yes-i-am-authorized   # live scan + correlate
+python3 run.py tlsscan 10.0.0.5:443 --engine sslscan --yes-i-am-authorized
+```
+
+**External tools** (optional, auto-detected when present): `nmap`, `rustscan`, `masscan`, `amass` for live scanning;
+`sslscan`, `testssl.sh` for the SSL/TLS page; `metasploit-framework`, `exploitdb` for exploitability data and the
+Metasploit workbench. Red Dragon runs fine without them — those features simply stay disabled until the tool is installed.
+
+**On a VPS**, reach the web UI through an SSH tunnel rather than binding to a public address:
+```bash
+ssh -L 5000:127.0.0.1:5000 user@your-vps      # then open http://127.0.0.1:5000 locally
+```
+
+## Screenshots
+
+| Risk dashboard | SSL/TLS report | Metasploit workbench |
+|---|---|---|
+| ![Risk dashboard](docs/dashboard.png) | ![SSL/TLS report](docs/tls.png) | ![Metasploit workbench](docs/exploit.png) |
+
 Run a scan (or upload a scanner XML file from Nmap, Nessus or another scanner). For every open service, cvecorr:
 
 1. reads **target, port, product and version** from the XML
@@ -38,7 +87,7 @@ Fuzzy Nmap guesses like `Samba 3.X - 4.X`, and services with no version, are **s
 ## Setup (Kali)
 
 ```bash
-unzip cvecorr.zip && cd cvecorr
+git clone https://github.com/sallubhainfotech/red-dragon.git && cd red-dragon
 bash setup.sh                     # apt installs python3-requests, python3-flask, exploitdb, metasploit-framework
 python3 run.py key --set YOUR-KEY # free key: https://nvd.nist.gov/developers/request-an-api-key
                                   # (or save it in the web UI: Settings)
@@ -157,6 +206,27 @@ and every tool is run with an argument list, never a shell, so target text canno
 | Nessus `.nessus` | SSH, HTTP and FTP banners in plugin output, plus versioned CPEs from plugin 45590 |
 | Advanced Port Scanner | its `<Advanced_Port_scanner>` export; splits the combined product+version field (e.g. `Microsoft IIS httpd 10.0`, `Samba smbd 4.6.2`) and fills service names from well-known ports |
 | Any other XML | heuristics: elements with a port plus product/version attributes or child tags, the IP from the nearest parent, and banner text like `Server: Apache/2.4.49` |
+
+## Metasploit workbench
+
+The **Exploit** page lists the Metasploit modules tied to your exact-version findings, with RHOSTS/RPORT/CVE
+pre-filled from the scan. For each module you can:
+
+- **Run check** — runs the module's `check` method (non-intrusive verification).
+- **Exploit / Run auxiliary** — runs the module. **LHOST** is auto-filled with this machine's IP for reverse payloads.
+- **Copy resource script** — copies a ready `.rc` you can run with `msfconsole -r`.
+
+**Safety model** (this launches real modules, so it is gated):
+
+- Every run requires ticking **"I am authorised to test these targets."**
+- Live exploitation is **off by default**. Start the server with `--allow-exploit` to enable the *Exploit* action;
+  *check* always works:
+  ```bash
+  python3 run.py web --allow-exploit      # local requests only
+  ```
+- Even when enabled, exploitation is refused unless the request comes from **localhost**, and `--allow-exploit` is
+  rejected together with a non-loopback `--host` — so an exposed UI can never fire exploits. Use an SSH tunnel.
+- All module options are strictly validated before they reach the resource script.
 
 ## Output columns
 
