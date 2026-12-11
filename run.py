@@ -176,8 +176,11 @@ def cmd_web(args):
         log("[!] Refusing --allow-exploit with a non-loopback --host. Bind to 127.0.0.1 and use an SSH tunnel.")
         return 2
     # Authentication is on by default: seed the redadmin/redadmin admin on first run.
+    # ensure_default_user() must run BEFORE auth_enabled() — on a fresh config there are no
+    # users yet, so auth_enabled() is only true *after* the seed.
+    seeded = config.ensure_default_user()
     if config.auth_enabled():
-        if config.ensure_default_user():
+        if seeded:
             log("[+] Login enabled. Default admin: redadmin / redadmin (you'll be asked to change it on first sign-in).")
         else:
             log("[+] Login enabled. Sign in on the web page (disable with: python3 run.py user --disable).")
